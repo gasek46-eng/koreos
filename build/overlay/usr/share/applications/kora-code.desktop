@@ -1,0 +1,13 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Kora Code
+GenericName=Code Editor
+Comment=Lightweight AI-assisted code editor for Kora OS
+Exec=kora-code %F
+Icon=/usr/share/kora/icons/code.svg
+Terminal=false
+Categories=Development;TextEditor;
+MimeType=text/plain;text/x-python;text/x-csrc;text/x-shellscript;application/json;text/markdown;
+StartupNotify=true
+StartupWMClass=os.kora.Code

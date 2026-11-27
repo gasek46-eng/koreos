@@ -1,0 +1,747 @@
+#!/usr/bin/env python3
+"""Kora RU Ecosystem Module manager (0 MB RAM when disabled).
+
+Subcommands: enable, disable, status, install-stack, doctor-json, sync-certs.
+Supports KORA_TEST_ROOT for isolated lifecycle testing without root/systemd side-effects.
+"""
+
+from __future__ import annotations
+
+import argparse
+import dataclasses
+import glob
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+TOKEN_VENDORS = {
+    "0a89": "Rutoken",
+    "24dc": "JaCarta",
+    "0529": "eToken",
+}
+
+DOCK_MODULE_ID = "image#gosuslugi"
+DOCK_MODULE_CFG = {
+    "path": "/usr/share/kora/icons/gosuslugi.svg",
+    "size": 44,
+    "on-click": "kora-gosuslugi",
+    "tooltip": False,
+}
+
+CHROMIUM_GOST_API = "https://api.github.com/repos/deemru/chromium-gost/releases/latest"
+IFCPLUGIN_URLS = (
+    "https://ds-plugin.gosuslugi.ru/plugin/upload/assets/distrib/IFCPlugin-x86_64.deb",
+    "https://gu-st.ru/content/lending/ifcplugin_x64.deb",
+)
+
+
+@dataclasses.dataclass(frozen=True)
+class Paths:
+    is_test: bool
+    test_root: Path | None
+    user_home: Path
+    flag_file: Path
+    dock_json: Path
+    udev_link: Path
+    udev_target: Path
+    ru_share_dir: Path
+    certs_dir: Path
+    cryptopro_dir: Path
+    usb_sysfs: Path
+    certs_sync_script: Path
+
+
+def resolve_paths() -> Paths:
+    raw_root = os.environ.get("KORA_TEST_ROOT", "").strip()
+    if raw_root:
+        root = Path(raw_root)
+        ru_share = root / "usr/share/kora/ru-module"
+        sync_script = ru_share / "ru-certs-sync.sh"
+        if not sync_script.exists():
+            repo_sync = Path(__file__).resolve().parents[2] / "share/kora/ru-module/ru-certs-sync.sh"
+            if repo_sync.exists():
+                sync_script = repo_sync
+            elif Path("/usr/share/kora/ru-module/ru-certs-sync.sh").exists():
+                sync_script = Path("/usr/share/kora/ru-module/ru-certs-sync.sh")
+        return Paths(
+            is_test=True,
+            test_root=root,
+            user_home=root,
+            flag_file=root / ".config/kora/ru-module.enabled",
+            dock_json=root / ".config/waybar/dock.json",
+            udev_link=root / "etc/udev/rules.d/99-kora-crypto-tokens.rules",
+            udev_target=ru_share / "99-kora-crypto-tokens.rules",
+            ru_share_dir=ru_share,
+            certs_dir=root / "usr/local/share/ca-certificates/gosuslugi",
+            cryptopro_dir=root / "opt/cprocsp",
+            usb_sysfs=root / "sys/bus/usb/devices",
+            certs_sync_script=sync_script,
+        )
+
+    home = Path.home()
+    config_home = Path(os.environ.get("XDG_CONFIG_HOME") or (home / ".config"))
+    ru_share = Path("/usr/share/kora/ru-module")
+    return Paths(
+        is_test=False,
+        test_root=None,
+        user_home=home,
+        flag_file=config_home / "kora/ru-module.enabled",
+        dock_json=config_home / "waybar/dock.json",
+        udev_link=Path("/etc/udev/rules.d/99-kora-crypto-tokens.rules"),
+        udev_target=ru_share / "99-kora-crypto-tokens.rules",
+        ru_share_dir=ru_share,
+        certs_dir=Path("/usr/local/share/ca-certificates/gosuslugi"),
+        cryptopro_dir=Path("/opt/cprocsp"),
+        usb_sysfs=Path("/sys/bus/usb/devices"),
+        certs_sync_script=ru_share / "ru-certs-sync.sh",
+    )
+
+
+def run_quiet(cmd: list[str], timeout: int = 4) -> subprocess.CompletedProcess[str] | None:
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def systemd_running() -> bool:
+    return bool(shutil.which("systemctl")) and Path("/run/systemd/system").exists()
+
+
+def is_pcscd_active(paths: Paths) -> bool:
+    if paths.is_test or not systemd_running():
+        return False
+    for unit in ("pcscd.socket", "pcscd.service"):
+        res = run_quiet(["systemctl", "is-active", "--quiet", unit])
+        if res and res.returncode == 0:
+            return True
+    return False
+
+
+def is_pcscd_enabled(paths: Paths) -> bool:
+    if paths.is_test or not systemd_running():
+        return False
+    res = run_quiet(["systemctl", "is-enabled", "--quiet", "pcscd.socket"])
+    return bool(res and res.returncode == 0)
+
+
+def has_certs(paths: Paths) -> bool:
+    if paths.certs_dir.is_dir() and any(paths.certs_dir.glob("*.crt")):
+        return True
+    if not paths.is_test and Path("/etc/ssl/certs/russian_trusted_root_ca.pem").exists():
+        return True
+    return False
+
+
+def detect_token(paths: Paths) -> str | None:
+    if paths.usb_sysfs.is_dir():
+        for vendor_file in sorted(paths.usb_sysfs.glob("*/idVendor")):
+            try:
+                vid = vendor_file.read_text(encoding="utf-8", errors="ignore").strip().lower()
+            except OSError:
+                continue
+            if vid not in TOKEN_VENDORS:
+                continue
+            label = TOKEN_VENDORS[vid]
+            dev_dir = vendor_file.parent
+            product = ""
+            pid = ""
+            try:
+                product = (dev_dir / "product").read_text(encoding="utf-8", errors="ignore").strip()
+            except OSError:
+                pass
+            try:
+                pid = (dev_dir / "idProduct").read_text(encoding="utf-8", errors="ignore").strip().lower()
+            except OSError:
+                pass
+            if product:
+                return product if label.lower() in product.lower() else f"{label} ({product})"
+            if pid:
+                return f"{label} ({vid}:{pid})"
+            return label
+
+    if not paths.is_test and shutil.which("lsusb"):
+        res = run_quiet(["lsusb"])
+        if res and res.returncode == 0:
+            for line in res.stdout.splitlines():
+                m = re.search(r"\bID\s+(0a89|24dc|0529):([0-9a-fA-F]{4})\s*(.*)", line, re.IGNORECASE)
+                if m:
+                    vid = m.group(1).lower()
+                    pid = m.group(2).lower()
+                    desc = m.group(3).strip()
+                    label = TOKEN_VENDORS[vid]
+                    if desc:
+                        return desc if label.lower() in desc.lower() else f"{label} ({desc})"
+                    return f"{label} ({vid}:{pid})"
+    return None
+
+
+def has_cryptopro(paths: Paths) -> bool:
+    for arch in ("amd64", "ia32"):
+        if (paths.cryptopro_dir / "bin" / arch / "csptest").exists():
+            return True
+    if not paths.is_test:
+        if shutil.which("csptest") or glob.glob("/opt/cprocsp/bin/*/csptest"):
+            return True
+    return False
+
+
+def has_chromium_gost(paths: Paths) -> bool:
+    if paths.is_test:
+        assert paths.test_root is not None
+        return any(
+            (paths.test_root / rel).exists()
+            for rel in ("usr/bin/chromium-gost", "usr/local/bin/chromium-gost", "opt/chromium-gost/chrome")
+        )
+    return bool(
+        shutil.which("chromium-gost")
+        or Path("/opt/chromium-gost/chrome").exists()
+        or Path("/usr/bin/chromium-gost").exists()
+    )
+
+
+def has_ifcplugin(paths: Paths) -> bool:
+    if paths.is_test:
+        assert paths.test_root is not None
+        return (paths.test_root / "opt/ifcplugin").exists()
+    if Path("/opt/ifcplugin").exists():
+        return True
+    res = run_quiet(["dpkg", "-s", "ifcplugin"])
+    return bool(res and res.returncode == 0)
+
+
+def load_json_dict(path: Path) -> dict | None:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
+def write_json_atomic(path: Path, data: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, ensure_ascii=False, indent=1)
+            fh.write("\n")
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def update_dock_json(paths: Paths, enable: bool) -> None:
+    if enable:
+        data = load_json_dict(paths.dock_json) if paths.dock_json.exists() else None
+        if data is None and not paths.is_test:
+            skel_dock = Path("/etc/skel/.config/waybar/dock.json")
+            if skel_dock.exists():
+                data = load_json_dict(skel_dock)
+        if data is None:
+            data = {"modules-center": []}
+
+        modules = data.get("modules-center")
+        if not isinstance(modules, list):
+            modules = []
+        modules = [m for m in modules if m != DOCK_MODULE_ID]
+        if "image#settings" in modules:
+            modules.insert(modules.index("image#settings"), DOCK_MODULE_ID)
+        else:
+            modules.append(DOCK_MODULE_ID)
+        data["modules-center"] = modules
+        data[DOCK_MODULE_ID] = dict(DOCK_MODULE_CFG)
+        write_json_atomic(paths.dock_json, data)
+        return
+
+    if not paths.dock_json.exists():
+        return
+    data = load_json_dict(paths.dock_json)
+    if data is None:
+        return
+    modules = data.get("modules-center")
+    if isinstance(modules, list):
+        data["modules-center"] = [m for m in modules if m != DOCK_MODULE_ID]
+    data.pop(DOCK_MODULE_ID, None)
+    write_json_atomic(paths.dock_json, data)
+
+
+def reload_waybar(paths: Paths) -> None:
+    if paths.is_test or not shutil.which("pkill"):
+        return
+    subprocess.run(["pkill", "-SIGUSR2", "-x", "waybar"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def run_privileged(script: str) -> int:
+    if os.geteuid() == 0:
+        cmd = ["sh", "-c", script]
+    elif shutil.which("sudo") and subprocess.run(
+        ["sudo", "-n", "true"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+    ).returncode == 0:
+        cmd = ["sudo", "sh", "-c", script]
+    elif shutil.which("pkexec") and (
+        os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY") or not sys.stdin.isatty()
+    ):
+        cmd = ["pkexec", "sh", "-c", script]
+    elif shutil.which("sudo") and sys.stdin.isatty():
+        cmd = ["sudo", "sh", "-c", script]
+    elif shutil.which("pkexec"):
+        cmd = ["pkexec", "sh", "-c", script]
+    else:
+        print("Требуются права администратора (sudo или pkexec не найдены).", file=sys.stderr)
+        return 1
+    return subprocess.run(cmd).returncode
+
+
+def udev_symlink_valid(paths: Paths) -> bool:
+    if not paths.udev_link.is_symlink():
+        return False
+    try:
+        return os.readlink(paths.udev_link) == str(paths.udev_target)
+    except OSError:
+        return False
+
+
+def cmd_enable(paths: Paths) -> int:
+    if paths.is_test:
+        paths.udev_link.parent.mkdir(parents=True, exist_ok=True)
+        if paths.udev_link.is_symlink() or paths.udev_link.exists():
+            paths.udev_link.unlink()
+        os.symlink(paths.udev_target, paths.udev_link)
+    else:
+        need_sys = not udev_symlink_valid(paths) or (
+            systemd_running() and (not is_pcscd_enabled(paths) or not is_pcscd_active(paths))
+        )
+        if need_sys:
+            steps = [
+                f"mkdir -p {shlex.quote(str(paths.udev_link.parent))}",
+                f"ln -sf {shlex.quote(str(paths.udev_target))} {shlex.quote(str(paths.udev_link))}",
+            ]
+            if systemd_running():
+                steps.append("(systemctl unmask pcscd.socket pcscd.service 2>/dev/null || true)")
+                steps.append("systemctl enable --now pcscd.socket")
+            if shutil.which("udevadm"):
+                steps.append("(udevadm control --reload-rules && udevadm trigger --subsystem-match=usb 2>/dev/null || true)")
+            rc = run_privileged(" && ".join(steps))
+            if rc != 0:
+                print("Не удалось применить системные настройки модуля РФ.", file=sys.stderr)
+                return rc
+
+    paths.flag_file.parent.mkdir(parents=True, exist_ok=True)
+    paths.flag_file.write_text("enabled\n", encoding="utf-8")
+    update_dock_json(paths, enable=True)
+    reload_waybar(paths)
+    return 0
+
+
+def cmd_disable(paths: Paths) -> int:
+    if paths.is_test:
+        if paths.udev_link.is_symlink() or paths.udev_link.exists():
+            paths.udev_link.unlink()
+    else:
+        need_sys = (
+            paths.udev_link.is_symlink()
+            or paths.udev_link.exists()
+            or is_pcscd_active(paths)
+            or is_pcscd_enabled(paths)
+        )
+        if need_sys:
+            steps = [f"rm -f {shlex.quote(str(paths.udev_link))}"]
+            if systemd_running():
+                steps.append("(systemctl disable --now pcscd.socket 2>/dev/null || true)")
+                steps.append("(systemctl stop pcscd.service 2>/dev/null || true)")
+            if shutil.which("udevadm"):
+                steps.append("(udevadm control --reload-rules 2>/dev/null || true)")
+            rc = run_privileged(" && ".join(steps))
+            if rc != 0:
+                print("Не удалось отключить системные службы модуля РФ.", file=sys.stderr)
+                return rc
+
+    paths.flag_file.unlink(missing_ok=True)
+    update_dock_json(paths, enable=False)
+    reload_waybar(paths)
+    return 0
+
+
+def get_status(paths: Paths) -> dict:
+    return {
+        "enabled": paths.flag_file.exists(),
+        "pcscd": is_pcscd_active(paths),
+        "certs": has_certs(paths),
+        "token": detect_token(paths),
+        "cryptopro": has_cryptopro(paths),
+        "chromium_gost": has_chromium_gost(paths),
+    }
+
+
+def cmd_status(paths: Paths) -> int:
+    print(json.dumps(get_status(paths), ensure_ascii=False))
+    return 0
+
+
+def cmd_doctor_json(paths: Paths) -> int:
+    st = get_status(paths)
+    enabled = st["enabled"]
+    items = []
+
+    if enabled:
+        items.append({
+            "status": "ok",
+            "title": "Модуль РФ",
+            "detail": "Включён (экосистема Госуслуг и ЭЦП активна)",
+            "fix_label": None,
+            "fix_cmd": None,
+        })
+    else:
+        items.append({
+            "status": "warn",
+            "title": "Модуль РФ",
+            "detail": "Выключен (0 МБ RAM). Включите для работы с ЭЦП и Госуслугами.",
+            "fix_label": "Включить",
+            "fix_cmd": "USERCMD:kora-ru-module enable",
+        })
+
+    if st["pcscd"]:
+        items.append({
+            "status": "ok",
+            "title": "Служба pcscd",
+            "detail": "Сокет pcscd.socket активен (on-demand)",
+            "fix_label": None,
+            "fix_cmd": None,
+        })
+    elif enabled:
+        items.append({
+            "status": "bad",
+            "title": "Служба pcscd",
+            "detail": "Модуль РФ включён, но сокет pcscd.socket не активен",
+            "fix_label": "Запустить pcscd",
+            "fix_cmd": "systemctl unmask pcscd.socket pcscd.service 2>/dev/null || true; systemctl enable --now pcscd.socket",
+        })
+    else:
+        items.append({
+            "status": "warn",
+            "title": "Служба pcscd",
+            "detail": "Отключена для экономии ОЗУ (включается вместе с модулем РФ)",
+            "fix_label": None,
+            "fix_cmd": None,
+        })
+
+    if st["certs"]:
+        items.append({
+            "status": "ok",
+            "title": "Сертификаты Минцифры",
+            "detail": "Корневой и выпускающий сертификаты (ГУЦ/НУЦ) установлены",
+            "fix_label": None,
+            "fix_cmd": None,
+        })
+    else:
+        items.append({
+            "status": "warn",
+            "title": "Сертификаты Минцифры",
+            "detail": "Сертификаты Russian Trusted CA не найдены",
+            "fix_label": "Синхронизировать",
+            "fix_cmd": "USERCMD:foot -T 'Сертификаты Минцифры' /usr/share/kora/ru-module/ru-certs-sync.sh",
+        })
+
+    if st["token"]:
+        if paths.udev_link.exists():
+            items.append({
+                "status": "ok",
+                "title": "USB-токен ЭЦП",
+                "detail": f"Подключён: {st['token']}",
+                "fix_label": None,
+                "fix_cmd": None,
+            })
+        else:
+            items.append({
+                "status": "warn",
+                "title": "USB-токен ЭЦП",
+                "detail": f"Обнаружен {st['token']}, но udev-правила модуля РФ не активны",
+                "fix_label": "Включить модуль РФ",
+                "fix_cmd": "USERCMD:kora-ru-module enable",
+            })
+    else:
+        items.append({
+            "status": "warn",
+            "title": "USB-токен ЭЦП",
+            "detail": "Не подключён (поддерживаются Рутокен 0a89, JaCarta 24dc, eToken 0529)",
+            "fix_label": None,
+            "fix_cmd": None,
+        })
+
+    if st["cryptopro"]:
+        items.append({
+            "status": "ok",
+            "title": "КриптоПро CSP",
+            "detail": "Криптопровайдер установлен в /opt/cprocsp",
+            "fix_label": None,
+            "fix_cmd": None,
+        })
+    else:
+        items.append({
+            "status": "warn",
+            "title": "КриптоПро CSP",
+            "detail": "Не установлен (требуется для КЭП и ГОСТ ЭЦП)",
+            "fix_label": "Установить стек",
+            "fix_cmd": "USERCMD:foot -T 'Установка стека РФ' kora-ru-module install-stack --pause",
+        })
+
+    if st["chromium_gost"]:
+        items.append({
+            "status": "ok",
+            "title": "Chromium-Gost",
+            "detail": "Браузер с поддержкой ГОСТ TLS установлен",
+            "fix_label": None,
+            "fix_cmd": None,
+        })
+    else:
+        items.append({
+            "status": "warn",
+            "title": "Chromium-Gost",
+            "detail": "Не установлен (требуется для работы с ГОСТ TLS на Госуслугах)",
+            "fix_label": "Установить стек",
+            "fix_cmd": "USERCMD:foot -T 'Установка стека РФ' kora-ru-module install-stack --pause",
+        })
+
+    print(json.dumps(items, ensure_ascii=False))
+    return 0
+
+
+def run_certs_sync(paths: Paths) -> int:
+    if not paths.certs_sync_script.exists():
+        print(f"Скрипт синхронизации сертификатов не найден: {paths.certs_sync_script}", file=sys.stderr)
+        return 1
+    env = os.environ.copy()
+    if paths.is_test and paths.test_root is not None:
+        env["KORA_TEST_ROOT"] = str(paths.test_root)
+    return subprocess.run(["bash", str(paths.certs_sync_script)], env=env).returncode
+
+
+def download_file(url: str, dest: Path, timeout: int = 45) -> bool:
+    req = urllib.request.Request(url, headers={"User-Agent": "KoraOS/0.4 (ru-module)"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp, dest.open("wb") as fh:
+            shutil.copyfileobj(resp, fh)
+        return dest.exists() and dest.stat().st_size > 0
+    except (OSError, urllib.error.URLError) as exc:
+        print(f"Ошибка загрузки {url}: {exc}", file=sys.stderr)
+        return False
+
+
+def is_valid_deb(path: Path) -> bool:
+    try:
+        return path.read_bytes()[:8] == b"!<arch>\n"
+    except OSError:
+        return False
+
+
+def install_deb(deb_path: Path) -> bool:
+    rc = run_privileged(f"apt-get install -y {shlex.quote(str(deb_path))}")
+    return rc == 0
+
+
+def install_chromium_gost(paths: Paths) -> None:
+    if has_chromium_gost(paths):
+        print("[OK] Chromium-Gost уже установлен.")
+        return
+    print("[..] Поиск последнего релиза Chromium-Gost...")
+    req = urllib.request.Request(CHROMIUM_GOST_API, headers={"User-Agent": "KoraOS/0.4 (ru-module)"})
+    deb_url = None
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            rel = json.loads(resp.read().decode("utf-8"))
+        for asset in rel.get("assets", []):
+            name = asset.get("name", "")
+            if name.endswith(".deb") and ("amd64" in name or "x86_64" in name):
+                deb_url = asset.get("browser_download_url")
+                break
+    except (OSError, urllib.error.URLError, json.JSONDecodeError) as exc:
+        print(f"[!] Не удалось получить список релизов Chromium-Gost: {exc}")
+
+    if not deb_url:
+        print("[!] Установите Chromium-Gost вручную: https://github.com/deemru/chromium-gost/releases")
+        return
+
+    with tempfile.TemporaryDirectory(prefix="kora-cgost-") as tmp:
+        deb_path = Path(tmp) / "chromium-gost.deb"
+        print(f"[..] Скачивание {deb_url}...")
+        if download_file(deb_url, deb_path, timeout=180) and is_valid_deb(deb_path):
+            if install_deb(deb_path):
+                print("[OK] Chromium-Gost установлен.")
+            else:
+                print("[!] Ошибка установки пакета Chromium-Gost.")
+        else:
+            print("[!] Скачанный файл Chromium-Gost повреждён или недоступен.")
+
+
+def install_ifcplugin(paths: Paths) -> None:
+    if has_ifcplugin(paths):
+        print("[OK] IFCPlugin уже установлен.")
+        return
+    print("[..] Установка плагина Госуслуг (IFCPlugin)...")
+    with tempfile.TemporaryDirectory(prefix="kora-ifc-") as tmp:
+        deb_path = Path(tmp) / "ifcplugin.deb"
+        for url in IFCPLUGIN_URLS:
+            if download_file(url, deb_path, timeout=90) and is_valid_deb(deb_path):
+                if install_deb(deb_path):
+                    print("[OK] IFCPlugin установлен.")
+                else:
+                    print("[!] Ошибка установки IFCPlugin.")
+                return
+    print("[!] Не удалось автоматически скачать IFCPlugin. Скачайте вручную с https://ds-plugin.gosuslugi.ru/")
+
+
+def find_download_archives(patterns: tuple[str, ...]) -> list[Path]:
+    dirs = [Path.home() / "Downloads", Path.home() / "Загрузки"]
+    matches: list[Path] = []
+    for d in dirs:
+        if not d.is_dir():
+            continue
+        for pat in patterns:
+            matches.extend(sorted(d.glob(pat), key=lambda p: p.stat().st_mtime, reverse=True))
+    return matches
+
+
+def install_cryptopro_from_downloads(paths: Paths) -> None:
+    if has_cryptopro(paths):
+        print("[OK] КриптоПро CSP уже установлен.")
+        return
+
+    archives = find_download_archives(("linux-amd64_deb*.tgz", "linux-amd64*.tgz", "linux-amd64*.tar.gz"))
+    if archives:
+        archive = archives[0]
+        print(f"[..] Найден архив КриптоПро: {archive}")
+        with tempfile.TemporaryDirectory(prefix="kora-csp-") as tmp:
+            res = subprocess.run(["tar", "-xzf", str(archive), "-C", tmp])
+            if res.returncode == 0:
+                installers = list(Path(tmp).rglob("install.sh"))
+                if installers:
+                    inst = installers[0]
+                    print(f"[..] Запуск установщика {inst.name}...")
+                    rc = run_privileged(f"cd {shlex.quote(str(inst.parent))} && sh ./install.sh")
+                    if rc == 0:
+                        print("[OK] КриптоПро CSP установлен.")
+                    else:
+                        print("[!] Установщик КриптоПро завершился с ошибкой.")
+                else:
+                    print("[!] В архиве не найден install.sh.")
+    else:
+        print(
+            "\n[!] КриптоПро CSP 5.0 R3 требует бесплатной регистрации на сайте разработчика:\n"
+            "    1. Скачайте «КриптоПро CSP 5.0 R3 для Linux (x64, deb)»:\n"
+            "       https://cryptopro.ru/products/csp/downloads\n"
+            "    2. Сохраните архив linux-amd64_deb.tgz в ~/Downloads (~/Загрузки).\n"
+            "    3. Повторно запустите: kora-ru-module install-stack\n"
+        )
+
+    cades_archives = find_download_archives(("cades-linux-amd64*.tar.gz", "cades_linux_amd64*.tar.gz"))
+    if cades_archives:
+        cades = cades_archives[0]
+        print(f"[..] Найден архив КриптоПро ЭЦП Browser plug-in: {cades}")
+        with tempfile.TemporaryDirectory(prefix="kora-cades-") as tmp:
+            if subprocess.run(["tar", "-xzf", str(cades), "-C", tmp]).returncode == 0:
+                debs = sorted(Path(tmp).rglob("*.deb"))
+                if debs:
+                    deb_args = " ".join(shlex.quote(str(p)) for p in debs)
+                    run_privileged(f"apt-get install -y {deb_args}")
+    else:
+        print("    Дополнительно (Browser Plug-in): https://cryptopro.ru/products/cades/plugin\n")
+
+
+def ensure_base_packages() -> None:
+    needed = []
+    if not shutil.which("pcscd"):
+        needed.append("pcscd")
+    if not shutil.which("certutil"):
+        needed.append("libnss3-tools")
+    if needed:
+        pkgs = " ".join(needed)
+        print(f"[..] Установка базовых пакетов ({pkgs})...")
+        run_privileged(f"apt-get update && apt-get install -y --no-install-recommends {pkgs} libccid libpcsclite1")
+
+
+def cmd_install_stack(paths: Paths, pause: bool = False) -> int:
+    if paths.is_test:
+        run_certs_sync(paths)
+        print("install-stack (test mode): certs, chromium-gost, ifcplugin, cryptopro")
+        return 0
+
+    if not paths.flag_file.exists():
+        rc = cmd_enable(paths)
+        if rc != 0:
+            return rc
+
+    ensure_base_packages()
+
+    print("==> 1/4 Синхронизация сертификатов Минцифры")
+    if run_certs_sync(paths) != 0:
+        print("[!] Предупреждение: не удалось синхронизировать сертификаты Минцифры.")
+
+    print("==> 2/4 Chromium-Gost")
+    install_chromium_gost(paths)
+
+    print("==> 3/4 Плагин Госуслуг (IFCPlugin)")
+    install_ifcplugin(paths)
+
+    print("==> 4/4 КриптоПро CSP 5.0 R3 и Browser Plug-in")
+    install_cryptopro_from_downloads(paths)
+
+    print("\nИтоговый статус стека РФ:")
+    print(json.dumps(get_status(paths), ensure_ascii=False, indent=2))
+    if pause and sys.stdin.isatty():
+        try:
+            input("\nНажмите Enter, чтобы закрыть окно...")
+        except EOFError:
+            pass
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="kora-ru-module",
+        description="Управление модулем экосистемы РФ (Госуслуги, токены ЭЦП, КриптоПро, Chromium-Gost)",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+    sub.add_parser("enable", help="Включить модуль РФ, pcscd.socket, udev и значок в доке")
+    sub.add_parser("disable", help="Выключить модуль РФ (0 МБ RAM, без удаления программ)")
+    sub.add_parser("status", help="Вывести JSON со статусом компонентов модуля РФ")
+    inst = sub.add_parser("install-stack", help="Установить сертификаты, Chromium-Gost, IFCPlugin и КриптоПро")
+    inst.add_argument("--pause", action="store_true", help="Ждать нажатия Enter после завершения")
+    sub.add_parser("doctor-json", help="Вывести JSON-диагностику для Kora Doctor")
+    sub.add_parser("sync-certs", help="Синхронизировать сертификаты Минцифры")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    paths = resolve_paths()
+
+    if args.command == "enable":
+        return cmd_enable(paths)
+    if args.command == "disable":
+        return cmd_disable(paths)
+    if args.command == "status":
+        return cmd_status(paths)
+    if args.command == "install-stack":
+        return cmd_install_stack(paths, pause=args.pause)
+    if args.command == "doctor-json":
+        return cmd_doctor_json(paths)
+    if args.command == "sync-certs":
+        return run_certs_sync(paths)
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

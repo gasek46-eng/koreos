@@ -1,0 +1,608 @@
+#!/usr/bin/env python3
+"""Kora Voice — push-to-toggle offline voice dictation via whisper.cpp.
+
+Usage:
+  kora-voice --toggle
+  kora-voice --status
+  kora-voice --waybar
+  kora-voice --set-lang <ru|en|auto>
+  kora-voice --set-device <name>
+  kora-voice --list-devices
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+TTL_SECONDS = int(os.environ.get("KORA_VOICE_TTL", "30"))
+VALID_LANGS = ("ru", "en", "auto")
+DEFAULT_CONFIG = {"lang": "auto", "device": "default"}
+
+MODEL_CANDIDATES = (
+    "ggml-tiny-q4_0.bin",
+    "ggml-tiny-q4.bin",
+    "tiny-q4.bin",
+    "whisper-tiny-q4.bin",
+    "ggml-tiny.bin",
+)
+
+
+def get_test_root() -> Path | None:
+    raw = os.environ.get("KORA_TEST_ROOT", "").strip()
+    return Path(raw) if raw else None
+
+
+def get_kora_config_dir() -> Path:
+    test_root = get_test_root()
+    if test_root is not None:
+        return test_root / ".config" / "kora"
+    xdg_cfg = os.environ.get("XDG_CONFIG_HOME", "").strip()
+    base = Path(xdg_cfg) if xdg_cfg else (Path.home() / ".config")
+    return base / "kora"
+
+
+def get_voice_config_file() -> Path:
+    return get_kora_config_dir() / "voice.json"
+
+
+def get_privacy_file() -> Path:
+    return get_kora_config_dir() / "privacy.enabled"
+
+
+def is_privacy_enabled() -> bool:
+    return get_privacy_file().is_file()
+
+
+def load_voice_config() -> dict[str, str]:
+    cfg_file = get_voice_config_file()
+    cfg = dict(DEFAULT_CONFIG)
+    if not cfg_file.is_file():
+        return cfg
+    try:
+        loaded = json.loads(cfg_file.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return cfg
+    if not isinstance(loaded, dict):
+        return cfg
+    lang = loaded.get("lang")
+    if isinstance(lang, str) and lang in VALID_LANGS:
+        cfg["lang"] = lang
+    device = loaded.get("device")
+    if isinstance(device, str) and device.strip():
+        cfg["device"] = device.strip()
+    return cfg
+
+
+def save_voice_config(cfg: dict[str, str]) -> Path:
+    cfg_file = get_voice_config_file()
+    cfg_file.parent.mkdir(parents=True, exist_ok=True)
+    cfg_file.write_text(json.dumps(cfg, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    return cfg_file
+
+
+def get_runtime_dir() -> Path:
+    xdg_rt = os.environ.get("XDG_RUNTIME_DIR", "").strip()
+    test_root = get_test_root()
+    if xdg_rt and test_root is None:
+        path = Path(xdg_rt)
+    elif test_root is not None:
+        path = test_root / "run"
+    else:
+        path = Path(f"/tmp/kora-runtime-{os.getuid()}")
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def get_paths() -> tuple[Path, Path, Path]:
+    rt = get_runtime_dir()
+    return rt, rt / "kora-voice.pid", rt / "kora-voice.json"
+
+
+def find_bin(names: tuple[str, ...]) -> str | None:
+    extra_dirs = ("/usr/local/bin", "/usr/bin")
+    for name in names:
+        found = shutil.which(name)
+        if found:
+            return found
+        for d in extra_dirs:
+            cand = os.path.join(d, name)
+            if os.path.isfile(cand) and os.access(cand, os.X_OK):
+                return cand
+    return None
+
+
+def find_recorder() -> tuple[str, str] | tuple[None, None]:
+    pw = find_bin(("pw-record",))
+    if pw:
+        return "pw-record", pw
+    ar = find_bin(("arecord",))
+    if ar:
+        return "arecord", ar
+    return None, None
+
+
+def find_whisper() -> str | None:
+    return find_bin(("whisper-cli", "whisper-cpp", "whisper.cpp", "whisper"))
+
+
+def find_model() -> str | None:
+    env_model = os.environ.get("KORA_WHISPER_MODEL")
+    if env_model and os.path.isfile(env_model):
+        return env_model
+    test_root = get_test_root()
+    if test_root is not None:
+        dirs = [
+            test_root / "usr" / "share" / "kora" / "models",
+            test_root / ".local" / "share" / "kora" / "models",
+        ]
+    else:
+        dirs = [
+            Path("/usr/share/kora/models"),
+            Path.home() / ".local" / "share" / "kora" / "models",
+        ]
+    for d in dirs:
+        for name in MODEL_CANDIDATES:
+            cand = d / name
+            if cand.is_file():
+                return str(cand)
+        if d.is_dir():
+            for pat in ("*tiny*q4*.bin", "*tiny*.bin", "*whisper*.bin"):
+                matches = sorted(d.glob(pat))
+                if matches:
+                    return str(matches[0])
+    return None
+
+
+def is_pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return False
+    stat_file = Path(f"/proc/{pid}/stat")
+    if stat_file.is_file():
+        try:
+            parts = stat_file.read_text(encoding="utf-8", errors="ignore").split()
+            if len(parts) > 2 and parts[2] == "Z":
+                return False
+        except OSError:
+            pass
+    return True
+
+
+def notify(title: str, body: str) -> None:
+    if get_test_root() is not None:
+        return
+    if not (os.environ.get("WAYLAND_DISPLAY") or os.environ.get("DISPLAY")):
+        return
+    ns = find_bin(("notify-send",))
+    if not ns:
+        return
+    try:
+        subprocess.Popen(
+            [ns, "-a", "Kora Voice", title, body],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    except OSError:
+        pass
+
+
+def safe_unlink(path: Path | None) -> None:
+    if path is None:
+        return
+    try:
+        path.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def read_active_state(pid_file: Path, state_file: Path) -> dict | None:
+    if not pid_file.is_file():
+        return None
+    try:
+        pid = int(pid_file.read_text(encoding="utf-8").strip())
+    except (OSError, ValueError):
+        return None
+    if not is_pid_alive(pid):
+        return None
+    state = {"pid": pid}
+    if state_file.is_file():
+        try:
+            loaded = json.loads(state_file.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                state.update(loaded)
+        except (OSError, ValueError):
+            pass
+    return state
+
+
+def cleanup_stale() -> dict | None:
+    rt, pid_file, state_file = get_paths()
+    active = read_active_state(pid_file, state_file)
+    active_wav = Path(active["wav_path"]) if active and active.get("wav_path") else None
+
+    if not active:
+        if state_file.is_file():
+            try:
+                old = json.loads(state_file.read_text(encoding="utf-8"))
+                if isinstance(old, dict) and old.get("wav_path"):
+                    safe_unlink(Path(old["wav_path"]))
+            except (OSError, ValueError):
+                pass
+        safe_unlink(pid_file)
+        safe_unlink(state_file)
+
+    now = time.time()
+    for wav in rt.glob("kora-voice*.wav"):
+        if active_wav and wav == active_wav:
+            continue
+        try:
+            if now - wav.stat().st_mtime >= TTL_SECONDS:
+                safe_unlink(wav)
+        except OSError:
+            pass
+    return active
+
+
+def stop_recorder(pid: int) -> None:
+    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGKILL):
+        if not is_pid_alive(pid):
+            return
+        try:
+            os.kill(pid, sig)
+        except OSError:
+            return
+        deadline = time.monotonic() + (2.0 if sig == signal.SIGINT else 1.0)
+        while time.monotonic() < deadline:
+            if not is_pid_alive(pid):
+                return
+            time.sleep(0.05)
+
+
+def transcribe(whisper_bin: str, model_path: str, wav_path: Path, lang: str = "auto") -> str:
+    lang_arg = lang if lang in VALID_LANGS else "auto"
+    cmd = [whisper_bin, "-m", model_path, "-f", str(wav_path), "-nt", "-l", lang_arg]
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=45)
+        if res.returncode != 0 and "-l" in cmd:
+            res = subprocess.run(
+                [whisper_bin, "-m", model_path, "-f", str(wav_path), "-nt"],
+                capture_output=True,
+                text=True,
+                timeout=45,
+            )
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    if res.returncode != 0:
+        return ""
+    lines = []
+    for line in res.stdout.splitlines():
+        s = line.strip()
+        if not s or (s.startswith("[") and s.endswith("]")):
+            continue
+        lines.append(s)
+    return " ".join(lines).strip()
+
+
+def list_audio_devices() -> list[dict[str, object]]:
+    cfg = load_voice_config()
+    current = cfg["device"]
+    devices: list[dict[str, object]] = [{
+        "name": "default",
+        "description": "Системный микрофон (по умолчанию)",
+        "backend": "default",
+        "active": current == "default",
+    }]
+    if get_test_root() is not None:
+        return devices
+    seen = {"default"}
+
+    pactl = find_bin(("pactl",))
+    if pactl:
+        try:
+            res = subprocess.run([pactl, "list", "short", "sources"], capture_output=True, text=True, timeout=2)
+            if res.returncode == 0:
+                for line in res.stdout.splitlines():
+                    cols = line.split("\t")
+                    if len(cols) < 2:
+                        continue
+                    name = cols[1].strip()
+                    if not name or name.endswith(".monitor") or name in seen:
+                        continue
+                    seen.add(name)
+                    devices.append({
+                        "name": name,
+                        "description": name,
+                        "backend": "pulse",
+                        "active": current == name,
+                    })
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+    if len(devices) == 1:
+        arecord = find_bin(("arecord",))
+        if arecord:
+            try:
+                res = subprocess.run([arecord, "-l"], capture_output=True, text=True, timeout=2)
+                if res.returncode == 0:
+                    for m in re.finditer(r"card\s+(\d+):\s+\S+\s+\[([^\]]+)\],\s+device\s+(\d+):\s+[^\[]+\[([^\]]+)\]", res.stdout):
+                        name = f"plughw:{m.group(1)},{m.group(3)}"
+                        if name in seen:
+                            continue
+                        seen.add(name)
+                        devices.append({
+                            "name": name,
+                            "description": f"{m.group(2)}: {m.group(4)}",
+                            "backend": "alsa",
+                            "active": current == name,
+                        })
+            except (OSError, subprocess.SubprocessError):
+                pass
+    return devices
+
+
+def paste_text(text: str) -> None:
+    wl_copy = find_bin(("wl-copy",))
+    if wl_copy:
+        try:
+            subprocess.run([wl_copy], input=text, text=True, timeout=3, check=False)
+        except OSError:
+            pass
+    wtype = find_bin(("wtype",))
+    if wtype:
+        try:
+            subprocess.run([wtype, "--", text], timeout=5, check=False)
+        except OSError:
+            pass
+
+
+def start_recording() -> int:
+    rt, pid_file, state_file = get_paths()
+    rec_name, rec_bin = find_recorder()
+    if not rec_bin or not rec_name:
+        msg = "pw-record or arecord not found"
+        notify("Голосовой ввод недоступен", msg)
+        print(json.dumps({"ok": False, "recording": False, "error": "missing_recorder", "message": msg}))
+        return 1
+
+    whisper_bin = find_whisper()
+    model_path = find_model()
+    if (not whisper_bin or not model_path) and os.environ.get("KORA_VOICE_RECORD_ONLY") != "1":
+        msg = "whisper-cli or tiny-q4 model not found under /usr/share/kora/models/"
+        notify("Голосовой ввод недоступен", msg)
+        print(json.dumps({
+            "ok": False,
+            "recording": False,
+            "error": "missing_whisper",
+            "whisper": whisper_bin,
+            "model": model_path,
+            "message": msg,
+        }))
+        return 1
+
+    cfg = load_voice_config()
+    device = cfg["device"]
+    wav_path = rt / f"kora-voice-{int(time.time())}-{os.getpid()}.wav"
+    if rec_name == "pw-record":
+        cmd = [rec_bin, "--rate", "16000", "--channels", "1", "--format", "s16"]
+        if device != "default":
+            cmd.extend(["--target", device])
+        cmd.append(str(wav_path))
+    else:
+        cmd = [rec_bin, "-f", "S16_LE", "-r", "16000", "-c", "1", "-q"]
+        if device != "default":
+            cmd.extend(["-D", device])
+        cmd.append(str(wav_path))
+
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    except OSError as exc:
+        notify("Голосовой ввод", f"Ошибка запуска записи: {exc}")
+        print(json.dumps({"ok": False, "recording": False, "error": str(exc)}))
+        return 1
+
+    pid_file.write_text(str(proc.pid), encoding="utf-8")
+    state_file.write_text(json.dumps({
+        "pid": proc.pid,
+        "recorder": rec_name,
+        "wav_path": str(wav_path),
+        "lang": cfg["lang"],
+        "device": device,
+        "started_at": time.time(),
+    }), encoding="utf-8")
+    notify("Голосовой ввод", "Запись... Нажмите Super+V для завершения")
+    print(json.dumps({"ok": True, "recording": True, "pid": proc.pid, "recorder": rec_name}))
+    return 0
+
+
+def stop_and_transcribe(active: dict) -> int:
+    _, pid_file, state_file = get_paths()
+    wav_raw = active.get("wav_path")
+    wav_path = Path(wav_raw) if wav_raw else None
+    try:
+        stop_recorder(int(active["pid"]))
+        safe_unlink(pid_file)
+        safe_unlink(state_file)
+
+        whisper_bin = find_whisper()
+        model_path = find_model()
+        if not whisper_bin or not model_path:
+            msg = "whisper-cli or tiny-q4 model not found"
+            notify("Голосовой ввод", msg)
+            print(json.dumps({"ok": False, "recording": False, "error": "missing_whisper", "message": msg}))
+            return 1
+
+        if not wav_path or not wav_path.is_file() or wav_path.stat().st_size <= 44:
+            notify("Голосовой ввод", "Аудио не записано")
+            print(json.dumps({"ok": True, "recording": False, "text": ""}))
+            return 0
+
+        lang = active.get("lang") or load_voice_config()["lang"]
+        text = transcribe(whisper_bin, model_path, wav_path, lang=str(lang))
+        if text:
+            paste_text(text)
+            notify("Голосовой ввод", text[:120])
+        else:
+            notify("Голосовой ввод", "Речь не распознана")
+        print(json.dumps({"ok": True, "recording": False, "text": text}, ensure_ascii=False))
+        return 0
+    finally:
+        safe_unlink(pid_file)
+        safe_unlink(state_file)
+        safe_unlink(wav_path)
+
+
+def cmd_toggle() -> int:
+    active = cleanup_stale()
+    if is_privacy_enabled():
+        if active:
+            _, pid_file, state_file = get_paths()
+            wav_raw = active.get("wav_path")
+            stop_recorder(int(active["pid"]))
+            safe_unlink(pid_file)
+            safe_unlink(state_file)
+            safe_unlink(Path(wav_raw) if wav_raw else None)
+            notify("Голосовой ввод отключён", "Включён режим приватности — запись остановлена")
+        else:
+            notify("Голосовой ввод недоступен", "Включён режим приватности — микрофон заблокирован")
+        print(json.dumps({
+            "ok": False,
+            "recording": False,
+            "error": "privacy_enabled",
+            "message": "Privacy mode is enabled",
+        }))
+        return 1
+    if active:
+        return stop_and_transcribe(active)
+    return start_recording()
+
+
+def cmd_status() -> int:
+    active = cleanup_stale()
+    cfg = load_voice_config()
+    rec_name, _ = find_recorder()
+    whisper_bin = find_whisper()
+    model_path = find_model()
+    print(json.dumps({
+        "recording": bool(active),
+        "pid": active["pid"] if active else None,
+        "recorder": active.get("recorder") if active else rec_name,
+        "whisper": whisper_bin,
+        "model": model_path,
+        "available": bool(rec_name and whisper_bin and model_path),
+        "ttl_seconds": TTL_SECONDS,
+        "lang": cfg["lang"],
+        "device": cfg["device"],
+        "privacy_enabled": is_privacy_enabled(),
+    }, ensure_ascii=False))
+    return 0
+
+
+def cmd_waybar() -> int:
+    active = cleanup_stale()
+    cfg = load_voice_config()
+    privacy = is_privacy_enabled()
+    rec_name, _ = find_recorder()
+    whisper_bin = find_whisper()
+    model_path = find_model()
+    available = bool(rec_name and whisper_bin and model_path)
+
+    if privacy:
+        payload = {
+            "text": "󰍭",
+            "tooltip": f"Голосовой ввод заблокирован (режим приватности)\nЯзык: {cfg['lang']} · Устройство: {cfg['device']}",
+            "class": "muted",
+        }
+    elif active:
+        payload = {
+            "text": "󰍬 REC",
+            "tooltip": f"Идёт запись голоса (Super+V для завершения)\nЯзык: {cfg['lang']} · Устройство: {cfg['device']}",
+            "class": "recording",
+        }
+    else:
+        avail_txt = "Super+V для диктовки" if available else "установите модель whisper-tiny-q4"
+        payload = {
+            "text": "󰍬",
+            "tooltip": f"Голосовой ввод ({avail_txt})\nЯзык: {cfg['lang']} · Устройство: {cfg['device']}",
+            "class": "idle",
+        }
+    print(json.dumps(payload, ensure_ascii=False))
+    return 0
+
+
+def cmd_set_lang(lang: str) -> int:
+    cfg = load_voice_config()
+    cfg["lang"] = lang
+    path = save_voice_config(cfg)
+    print(json.dumps({"ok": True, **cfg, "config": str(path)}, ensure_ascii=False))
+    return 0
+
+
+def cmd_set_device(device: str) -> int:
+    cleaned = device.strip()
+    if not cleaned:
+        print(json.dumps({"ok": False, "error": "empty_device"}))
+        return 1
+    cfg = load_voice_config()
+    cfg["device"] = cleaned
+    path = save_voice_config(cfg)
+    print(json.dumps({"ok": True, **cfg, "config": str(path)}, ensure_ascii=False))
+    return 0
+
+
+def cmd_list_devices() -> int:
+    print(json.dumps(list_audio_devices(), ensure_ascii=False))
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Kora OS offline voice dictation toggle")
+    parser.add_argument("--toggle", action="store_true", help="Start or stop+transcribe dictation")
+    parser.add_argument("--status", action="store_true", help="Print voice status as JSON")
+    parser.add_argument("--waybar", action="store_true", help="Print Waybar JSON status")
+    parser.add_argument("--set-lang", choices=VALID_LANGS, metavar="<ru|en|auto>", help="Set transcription language")
+    parser.add_argument("--set-device", metavar="<name>", help="Set input audio device")
+    parser.add_argument("--list-devices", action="store_true", help="Print audio input devices as JSON list")
+    args = parser.parse_args()
+
+    if args.set_lang is not None:
+        rc = cmd_set_lang(args.set_lang)
+        if not (args.set_device is not None or args.toggle or args.status or args.waybar or args.list_devices):
+            return rc
+    if args.set_device is not None:
+        rc = cmd_set_device(args.set_device)
+        if rc != 0 or not (args.toggle or args.status or args.waybar or args.list_devices):
+            return rc
+    if args.list_devices:
+        return cmd_list_devices()
+    if args.waybar:
+        return cmd_waybar()
+    if args.toggle:
+        return cmd_toggle()
+    if args.status:
+        return cmd_status()
+    if args.set_lang is not None or args.set_device is not None:
+        return 0
+    parser.print_help()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

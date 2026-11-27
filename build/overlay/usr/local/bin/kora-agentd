@@ -1,0 +1,803 @@
+#!/usr/bin/env python3
+"""Kora AI Agent Bus daemon (JSON-RPC over UNIX socket + Tier 0 Intent Router)."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import selectors
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import time
+from typing import Any
+
+MAX_LINE_BYTES = 65536
+AGENT_NAMES = (
+    "kora-agentd",
+    "kora-oom-guard",
+    "kora-doctor-daemon",
+    "kora-semantic-indexer",
+    "kora-voice",
+    "kora-slm-ctl",
+    "llama-server",
+    "whisper-cli",
+)
+
+THEME_ALIASES: dict[str, tuple[str, ...]] = {
+    "night": ("night", "ночь", "ночн", "темн", "тёмн", "dark"),
+    "ocean": ("ocean", "океан", "синяя", "синюю", "синей", "синий", "морск", "blue"),
+    "forest": ("forest", "лес", "лесн", "зелен", "зелён", "green"),
+    "sunset": ("sunset", "закат", "оранж", "orange"),
+    "graphite": ("graphite", "графит", "серую", "серая", "серой", "gray", "grey"),
+    "day": ("day", "день", "дневн", "светл", "белую", "белая", "light"),
+    "dawn": ("dawn", "рассвет", "розов", "pink"),
+    "mist": ("mist", "туман", "бирюз", "teal"),
+}
+
+
+class PrefixTrie:
+    """Compact prefix Trie for Tier 0 fast-path routing."""
+
+    def __init__(self) -> None:
+        self.root: dict[str, Any] = {}
+
+    def insert(self, prefix: str, handler_tag: str) -> None:
+        node = self.root
+        for ch in prefix:
+            node = node.setdefault(ch, {})
+        node["\0"] = handler_tag
+
+    def longest_match(self, text: str) -> tuple[str, str] | None:
+        node = self.root
+        best: tuple[str, str] | None = None
+        for idx, ch in enumerate(text):
+            if ch not in node:
+                break
+            node = node[ch]
+            if "\0" in node:
+                best = (text[: idx + 1], node["\0"])
+        return best
+
+
+def build_trie() -> PrefixTrie:
+    trie = PrefixTrie()
+    for p in (
+        "поиск по смыслу ",
+        "найди файл ",
+        "найти файл ",
+        "найди ",
+        "найти ",
+        "поиск ",
+        "ищи ",
+        "search ",
+        "find ",
+    ):
+        trie.insert(p, "search")
+    for p in ("тема ", "theme ", "оформление ", "смени тему ", "поставь тему ", "включи тему "):
+        trie.insert(p, "theme")
+    return trie
+
+
+TIER0_TRIE = build_trie()
+
+
+def default_socket_path() -> str:
+    rt = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+    return os.path.join(rt, "kora-agents.sock")
+
+
+def kora_config_dir() -> str:
+    raw_root = os.environ.get("KORA_TEST_ROOT", "").strip()
+    if raw_root:
+        return os.path.join(raw_root, ".config", "kora")
+    cfg_home = os.environ.get("XDG_CONFIG_HOME")
+    if cfg_home:
+        return os.path.join(cfg_home, "kora")
+    return os.path.join(os.path.expanduser("~"), ".config", "kora")
+
+
+def is_privacy_enabled() -> bool:
+    return os.path.exists(os.path.join(kora_config_dir(), "privacy.enabled"))
+
+
+def detect_active_agents() -> list[str]:
+    found = {"kora-agentd"}
+    if not os.path.isdir("/proc"):
+        return ["kora-agentd"]
+    try:
+        for entry in os.scandir("/proc"):
+            if not entry.name.isdigit():
+                continue
+            try:
+                with open(os.path.join(entry.path, "cmdline"), "rb") as fh:
+                    raw = fh.read(512).replace(b"\x00", b" ").decode("utf-8", "ignore")
+            except OSError:
+                continue
+            for name in AGENT_NAMES:
+                if name in raw:
+                    found.add(name)
+    except OSError:
+        pass
+    ordered = ["kora-agentd"] + sorted(found - {"kora-agentd"})
+    return ordered
+
+
+def read_memory_psi() -> dict[str, float] | None:
+    try:
+        with open("/proc/pressure/memory", "r", encoding="utf-8") as fh:
+            out: dict[str, float] = {}
+            for line in fh:
+                parts = line.split()
+                if not parts or parts[0] not in ("some", "full"):
+                    continue
+                for kv in parts[1:]:
+                    if kv.startswith("avg10="):
+                        out[f"{parts[0]}_avg10"] = float(kv.split("=", 1)[1])
+            return out or None
+    except (OSError, ValueError):
+        return None
+
+
+def make_resp(ok: bool, action: str, message: str, data: dict[str, Any] | None = None) -> dict[str, Any]:
+    return {
+        "ok": ok,
+        "action": action,
+        "message": message,
+        "data": data if data is not None else {},
+    }
+
+
+def run_cmd(
+    cmd: list[str],
+    *,
+    background: bool = False,
+    timeout: float = 10.0,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    binary = shutil.which(cmd[0])
+    if dry_run:
+        return {"command": cmd, "executed": False, "dry_run": True}
+    if not binary:
+        return {"command": cmd, "executed": False, "reason": "binary_not_found"}
+
+    full_cmd = [binary] + cmd[1:]
+    try:
+        if background:
+            subprocess.Popen(
+                full_cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            return {"command": cmd, "executed": True, "background": True}
+        proc = subprocess.run(
+            full_cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=timeout,
+        )
+        return {
+            "command": cmd,
+            "executed": True,
+            "returncode": proc.returncode,
+            "stdout": proc.stdout.strip(),
+            "stderr": proc.stderr.strip(),
+        }
+    except (OSError, subprocess.SubprocessError) as exc:
+        return {"command": cmd, "executed": False, "error": str(exc)}
+
+
+def _exec_result_response(
+    action: str,
+    ok_msg: str,
+    exec_info: dict[str, Any],
+    extra: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    data = dict(exec_info)
+    if extra:
+        data.update(extra)
+    if exec_info.get("error"):
+        return make_resp(False, action, exec_info["error"], data)
+    rc = exec_info.get("returncode")
+    if rc is not None and rc != 0:
+        err = exec_info.get("stderr") or exec_info.get("stdout") or f"exit code {rc}"
+        return make_resp(False, action, err, data)
+    msg = ok_msg
+    if not exec_info.get("executed"):
+        reason = exec_info.get("reason", "skipped")
+        msg = f"{ok_msg} ({reason})"
+    return make_resp(True, action, msg, data)
+
+
+def _match_theme(text: str) -> str | None:
+    words = text.replace(",", " ").replace(".", " ").split()
+    for theme, aliases in THEME_ALIASES.items():
+        for alias in aliases:
+            if alias in words or any(w.startswith(alias) for w in words):
+                return theme
+    return None
+
+
+def _handle_nightlight(q: str, dry_run: bool) -> dict[str, Any]:
+    night_flag = os.path.join(kora_config_dir(), "night")
+    is_on = os.path.exists(night_flag)
+    want_off = any(k in q for k in ("выключ", "отключ", "убери", "холодн", "обычн", "off", "disable"))
+    want_on = not want_off and any(k in q for k in ("включ", "тепле", "тёпл", "on", "enable", "warm"))
+
+    if want_on:
+        if is_on:
+            return make_resp(True, "nightlight_on", "Ночной режим уже включён", {"already": True})
+        info = run_cmd(["kora-nightlight"], timeout=5.0, dry_run=dry_run)
+        return _exec_result_response("nightlight_on", "Ночной режим включён", info)
+
+    if want_off:
+        if not is_on and not dry_run and shutil.which("kora-nightlight"):
+            return make_resp(True, "nightlight_off", "Ночной режим уже выключен", {"already": True})
+        info = run_cmd(["kora-nightlight"], timeout=5.0, dry_run=dry_run)
+        return _exec_result_response("nightlight_off", "Ночной режим выключен", info)
+
+    info = run_cmd(["kora-nightlight"], timeout=5.0, dry_run=dry_run)
+    return _exec_result_response("nightlight", "Ночной режим переключён", info)
+
+
+def _handle_search(term: str, dry_run: bool) -> dict[str, Any]:
+    term = term.strip()
+    if not term:
+        info = run_cmd(["kora-semantic-indexer", "--status"], timeout=5.0, dry_run=dry_run)
+        return _exec_result_response("search_status", "Укажите запрос после «найди ...»", info)
+
+    info = run_cmd(["kora-semantic-indexer", "--query", term], timeout=10.0, dry_run=dry_run)
+    results: list[Any] = []
+    stdout = info.get("stdout", "")
+    if stdout:
+        try:
+            parsed = json.loads(stdout)
+            if isinstance(parsed, list):
+                results = parsed
+        except ValueError:
+            pass
+    extra = {"query": term, "results": results}
+    if results:
+        top = ", ".join(os.path.basename(r.get("path", "")) for r in results[:3] if isinstance(r, dict))
+        msg = f"Найдено ({len(results)}): {top}"
+    elif info.get("executed") and info.get("returncode", 1) == 0:
+        msg = f"По запросу «{term}» ничего не найдено"
+    else:
+        msg = f"Поиск: {term}"
+    return _exec_result_response("search", msg, info, extra)
+
+
+def _handle_doctor(dry_run: bool) -> dict[str, Any]:
+    info = run_cmd(["kora-settings", "--report"], timeout=20.0, dry_run=dry_run)
+    if info.get("executed") and info.get("returncode") == 0:
+        report_path = info.get("stdout", "").splitlines()[-1] if info.get("stdout") else ""
+        return make_resp(
+            True,
+            "doctor",
+            f"Отчёт Kora Doctor сохранён: {report_path}" if report_path else "Проверка Kora Doctor завершена",
+            {"report_path": report_path, **info},
+        )
+    if not info.get("executed") and info.get("reason") == "binary_not_found":
+        return make_resp(
+            True,
+            "doctor",
+            "Kora Doctor: шина активна (kora-settings не установлен)",
+            {"agents": detect_active_agents(), "memory_psi": read_memory_psi(), **info},
+        )
+    # Fallback summary if kora-settings failed (e.g. non-Linux / missing /proc/cmdline)
+    return make_resp(
+        True,
+        "doctor",
+        "Kora Doctor: базовая диагностика выполнена",
+        {"agents": detect_active_agents(), "memory_psi": read_memory_psi(), **info},
+    )
+
+
+def _handle_privacy(q: str, dry_run: bool) -> dict[str, Any]:
+    words = set(q.replace(",", " ").replace(".", " ").split())
+    want_off = ("off" in words) or any(
+        k in q for k in ("выключ", "отключ", "деактивир", "disable", "стоп", "stop")
+    )
+    want_on = not want_off and (
+        ("on" in words) or any(k in q for k in ("включ", "активир", "enable"))
+    )
+    want_toggle = any(k in q for k in ("переключ", "toggle"))
+
+    if want_off:
+        info = run_cmd(["kora-privacy", "disable"], timeout=10.0, dry_run=dry_run)
+        return _exec_result_response("privacy_disable", "Режим приватности выключен", info)
+    if want_on:
+        info = run_cmd(["kora-privacy", "enable"], timeout=10.0, dry_run=dry_run)
+        return _exec_result_response("privacy_enable", "Режим приватности включён", info)
+    if want_toggle:
+        info = run_cmd(["kora-privacy", "toggle"], timeout=10.0, dry_run=dry_run)
+        return _exec_result_response("privacy_toggle", "Режим приватности переключён", info)
+
+    info = run_cmd(["kora-privacy", "status"], timeout=5.0, dry_run=dry_run)
+    extra: dict[str, Any] = {}
+    msg = "Статус режима приватности"
+    stdout = info.get("stdout", "")
+    if stdout:
+        try:
+            parsed = json.loads(stdout)
+            if isinstance(parsed, dict) and "enabled" in parsed:
+                extra["privacy_status"] = parsed
+                msg = "Режим приватности: включён" if parsed["enabled"] else "Режим приватности: выключен"
+        except ValueError:
+            msg = stdout
+    return _exec_result_response("privacy_status", msg, info, extra)
+
+
+def route_intent(query: str, *, dry_run: bool = False) -> dict[str, Any]:
+    collapsed = " ".join(query.strip().split())
+    if not collapsed:
+        return make_resp(False, "unhandled", "Пустой запрос", {"query": query})
+
+    q = collapsed.lower()
+    words = set(q.replace(",", " ").replace(".", " ").split())
+
+    # 1. Trie fast-path prefixes
+    matched = TIER0_TRIE.longest_match(q)
+    if matched:
+        prefix, tag = matched
+        rest = collapsed[len(prefix) :].strip()
+        if tag == "search":
+            return _handle_search(rest, dry_run)
+        if tag == "theme":
+            theme = _match_theme(rest.lower())
+            if theme:
+                info = run_cmd(["kora-theme", theme], timeout=6.0, dry_run=dry_run)
+                return _exec_result_response(f"theme:{theme}", f"Тема переключена: {theme}", info, {"theme": theme})
+
+    if q in ("найди", "найти", "поиск", "поиск по смыслу", "🔍 поиск по смыслу", "search", "find"):
+        return _handle_search("", dry_run)
+
+    if any(k in q for k in ("переиндекс", "индексируй", "индексация", "index files")):
+        info = run_cmd(["kora-semantic-indexer", "--index", "--force"], timeout=25.0, dry_run=dry_run)
+        return _exec_result_response("index", "Индексация файлов запущена", info)
+
+    # 2. Kora Doctor
+    if any(
+        k in q
+        for k in (
+            "kora doctor",
+            "kora доктор",
+            "доктор",
+            "doctor",
+            "диагностик",
+            "проверь систем",
+            "проверка систем",
+            "отчёт",
+            "отчет",
+        )
+    ):
+        return _handle_doctor(dry_run)
+
+    # 3. RU module (Gosuslugi / Rutoken / CryptoPro)
+    if any(k in q for k in ("госуслуг", "рутокен", "rutoken", "gosuslugi", "эцп", "криптопро", "модуль рф", "рф")):
+        if any(k in q for k in ("выключ", "отключ", "disable", "стоп", "stop")):
+            info = run_cmd(["kora-ru-module", "disable"], timeout=10.0, dry_run=dry_run)
+            return _exec_result_response("ru_disable", "Модуль РФ выключен", info)
+        if any(k in q for k in ("включ", "активир", "enable")):
+            info = run_cmd(["kora-ru-module", "enable"], timeout=10.0, dry_run=dry_run)
+            return _exec_result_response("ru_enable", "Модуль РФ включён", info)
+        if any(k in q for k in ("установ", "install", "настрой стек")):
+            info = run_cmd(["kora-ru-module", "install-stack"], background=True, dry_run=dry_run)
+            return _exec_result_response("ru_install", "Запущена установка стека РФ", info)
+        if any(k in q for k in ("статус", "status", "проверь")):
+            info = run_cmd(["kora-ru-module", "status"], timeout=5.0, dry_run=dry_run)
+            return _exec_result_response("ru_status", info.get("stdout") or "Статус модуля РФ", info)
+        info = run_cmd(["kora-gosuslugi"], background=True, dry_run=dry_run)
+        return _exec_result_response("ru_launch", "Запуск Госуслуг", info)
+
+    # 4. Nightlight
+    if any(
+        k in q
+        for k in (
+            "ночной режим",
+            "ночной свет",
+            "ночная подсветка",
+            "теплый экран",
+            "тёплый экран",
+            "теплее",
+            "холоднее",
+            "nightlight",
+            "night light",
+            "night mode",
+        )
+    ):
+        return _handle_nightlight(q, dry_run)
+
+    # 5. Themes (keyword + theme name, or explicit theme word)
+    has_theme_ctx = any(k in q for k in ("тема", "тему", "темы", "theme", "оформлен", "стиль"))
+    matched_theme = _match_theme(q)
+    if matched_theme and (has_theme_ctx or q in ("ocean", "forest", "sunset", "graphite", "dawn", "mist")):
+        info = run_cmd(["kora-theme", matched_theme], timeout=6.0, dry_run=dry_run)
+        return _exec_result_response(
+            f"theme:{matched_theme}", f"Тема переключена: {matched_theme}", info, {"theme": matched_theme}
+        )
+
+    # 5.5. Privacy mode
+    if any(
+        k in q
+        for k in (
+            "приватность",
+            "приватност",
+            "приватный режим",
+            "режим приватности",
+            "конфиденциальност",
+            "privacy",
+        )
+    ) or "incognito" in words:
+        return _handle_privacy(q, dry_run)
+
+    # 5.6. Kora Code editor
+    if any(
+        k in q
+        for k in (
+            "kora code",
+            "kora-code",
+            "кора код",
+            "редактор кода",
+            "code editor",
+        )
+    ) or "ide" in words:
+        info = run_cmd(["kora-code"], background=True, dry_run=dry_run)
+        return _exec_result_response("kora_code", "Запуск Kora Code", info)
+
+    # 6. Wi-Fi / Sound / Brightness / Settings
+    want_off = ("off" in words) or any(k in q for k in ("выключ", "отключ"))
+    want_on = ("on" in words) or ("включ" in q)
+
+    if any(k in q for k in ("wifi", "wi-fi", "вайфай", "вай-фай", "беспроводн", "сеть", "интернет")):
+        if want_off and shutil.which("nmcli"):
+            info = run_cmd(["nmcli", "radio", "wifi", "off"], timeout=5.0, dry_run=dry_run)
+            return _exec_result_response("wifi_off", "Wi-Fi выключен", info)
+        if want_on and shutil.which("nmcli"):
+            info = run_cmd(["nmcli", "radio", "wifi", "on"], timeout=5.0, dry_run=dry_run)
+            return _exec_result_response("wifi_on", "Wi-Fi включён", info)
+        info = run_cmd(["kora-settings", "wifi"], background=True, dry_run=dry_run)
+        return _exec_result_response("settings:wifi", "Открыты настройки Wi-Fi", info)
+
+    if any(k in q for k in ("блютуз", "bluetooth")):
+        if want_off and shutil.which("bluetoothctl"):
+            info = run_cmd(["bluetoothctl", "power", "off"], timeout=5.0, dry_run=dry_run)
+            return _exec_result_response("bluetooth_off", "Bluetooth выключен", info)
+        if want_on and shutil.which("bluetoothctl"):
+            info = run_cmd(["bluetoothctl", "power", "on"], timeout=5.0, dry_run=dry_run)
+            return _exec_result_response("bluetooth_on", "Bluetooth включён", info)
+        info = run_cmd(["kora-settings", "sound"], background=True, dry_run=dry_run)
+        return _exec_result_response("settings:sound", "Открыты настройки звука и Bluetooth", info)
+
+    if any(k in q for k in ("звук", "громк", "тише", "аудио", "sound", "volume", "audio", "mute")):
+        if (("mute" in words) or any(k in q for k in ("выключ звук", "без звука"))) and shutil.which("wpctl"):
+            info = run_cmd(["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"], timeout=3.0, dry_run=dry_run)
+            return _exec_result_response("sound_mute", "Звук переключён (mute)", info)
+        info = run_cmd(["kora-settings", "sound"], background=True, dry_run=dry_run)
+        return _exec_result_response("settings:sound", "Открыты настройки звука", info)
+
+    if any(k in q for k in ("яркость", "яркост", "подсветк", "экран", "дисплей", "монитор", "brightness", "display")):
+        info = run_cmd(["kora-settings", "display"], background=True, dry_run=dry_run)
+        return _exec_result_response("settings:display", "Открыты настройки экрана", info)
+
+    if any(k in q for k in ("питание", "батаре", "аккумулятор", "power")):
+        info = run_cmd(["kora-settings", "power"], background=True, dry_run=dry_run)
+        return _exec_result_response("settings:power", "Открыты настройки питания", info)
+
+    if any(k in q for k in ("настройк", "settings", "параметр")):
+        info = run_cmd(["kora-settings"], background=True, dry_run=dry_run)
+        return _exec_result_response("settings", "Открыты настройки Kora", info)
+
+    # 7. Fallback to kora-slm-ctl if installed
+    if shutil.which("kora-slm-ctl"):
+        if dry_run:
+            return make_resp(
+                True,
+                "slm",
+                f"SLM query (dry-run): {collapsed}",
+                {"query": collapsed, "executed": False, "dry_run": True, "privacy_enabled": is_privacy_enabled()},
+            )
+        info = run_cmd(["kora-slm-ctl", "query", collapsed], timeout=35.0, dry_run=dry_run)
+        raw_out = info.get("stdout") or ""
+        parsed: dict[str, Any] | None = None
+        if raw_out:
+            try:
+                obj = json.loads(raw_out)
+                if isinstance(obj, dict):
+                    parsed = obj
+            except ValueError:
+                parsed = None
+        if info.get("executed") and info.get("returncode") == 0 and raw_out:
+            reply = str((parsed or {}).get("response") or raw_out).strip()
+            extra: dict[str, Any] = {"query": collapsed, "privacy_enabled": is_privacy_enabled(), **info}
+            if parsed and "tier" in parsed:
+                extra["tier"] = parsed["tier"]
+            return make_resp(True, "slm", reply, extra)
+        err_code = str((parsed or {}).get("error") or "")
+        err_msg = str((parsed or {}).get("message") or info.get("stderr") or raw_out or "kora-slm-ctl недоступен")
+        if err_code == "privacy_blocked":
+            return make_resp(
+                False,
+                "privacy_blocked",
+                err_msg,
+                {"query": collapsed, "slm_attempted": True, "privacy_enabled": True, "cloud_blocked": True, **info},
+            )
+        return make_resp(
+            False,
+            "unhandled",
+            err_msg,
+            {"query": collapsed, "slm_attempted": True, "privacy_enabled": is_privacy_enabled(), **info},
+        )
+
+    return make_resp(
+        False,
+        "unhandled",
+        f"Неизвестная команда: {collapsed}",
+        {"query": collapsed, "privacy_enabled": is_privacy_enabled()},
+    )
+
+
+class AgentBusServer:
+    """Single-threaded async UNIX socket JSON-RPC server over selectors."""
+
+    def __init__(self, sock_path: str, *, once: bool = False, dry_run: bool = False) -> None:
+        self.sock_path = sock_path
+        self.once = once
+        self.dry_run = dry_run
+        self.started_at = time.monotonic()
+        self.sel = selectors.DefaultSelector()
+        self.running = True
+        self.clients: dict[socket.socket, dict[str, Any]] = {}
+        self.srv_sock: socket.socket | None = None
+
+    def _handle_line(self, line: bytes) -> dict[str, Any]:
+        try:
+            req = json.loads(line.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError) as exc:
+            return make_resp(False, "error", f"Некорректный JSON: {exc}")
+
+        if not isinstance(req, dict):
+            return make_resp(False, "error", "Ожидается JSON-объект")
+
+        cmd = req.get("cmd")
+        query = str(req.get("query") or "")
+
+        if cmd == "status":
+            data: dict[str, Any] = {
+                "socket": self.sock_path,
+                "pid": os.getpid(),
+                "uptime_sec": round(time.monotonic() - self.started_at, 2),
+                "agents": detect_active_agents(),
+                "privacy_enabled": is_privacy_enabled(),
+            }
+            psi = read_memory_psi()
+            if psi is not None:
+                data["memory_psi"] = psi
+            return make_resp(True, "status", "kora-agentd active", data)
+
+        if cmd == "doctor":
+            return _handle_doctor(self.dry_run)
+
+        if cmd == "intent":
+            return route_intent(query, dry_run=self.dry_run)
+
+        return make_resp(False, "error", f"Неизвестная команда cmd: {cmd}")
+
+    def _accept(self, srv: socket.socket) -> None:
+        conn, _ = srv.accept()
+        conn.setblocking(False)
+        self.clients[conn] = {
+            "in": bytearray(),
+            "out": bytearray(),
+            "close": False,
+        }
+        self.sel.register(conn, selectors.EVENT_READ, data="client")
+
+    def _close_client(self, conn: socket.socket) -> None:
+        try:
+            self.sel.unregister(conn)
+        except (KeyError, ValueError):
+            pass
+        self.clients.pop(conn, None)
+        try:
+            conn.close()
+        except OSError:
+            pass
+
+    def _read_client(self, conn: socket.socket) -> None:
+        state = self.clients.get(conn)
+        if state is None:
+            return
+        try:
+            chunk = conn.recv(4096)
+        except BlockingIOError:
+            return
+        except OSError:
+            self._close_client(conn)
+            return
+
+        if not chunk:
+            tail = bytes(state["in"]).strip()
+            state["in"].clear()
+            if tail:
+                resp = self._handle_line(tail)
+                state["out"].extend((json.dumps(resp, ensure_ascii=False) + "\n").encode("utf-8"))
+            if state["out"]:
+                state["close"] = True
+                self.sel.modify(conn, selectors.EVENT_WRITE, data="client")
+            else:
+                self._close_client(conn)
+            return
+
+        state["in"].extend(chunk)
+        if len(state["in"]) > MAX_LINE_BYTES:
+            self._close_client(conn)
+            return
+
+        while b"\n" in state["in"]:
+            idx = state["in"].index(b"\n")
+            line = bytes(state["in"][:idx]).strip()
+            del state["in"][: idx + 1]
+            if not line:
+                continue
+            resp = self._handle_line(line)
+            encoded = (json.dumps(resp, ensure_ascii=False) + "\n").encode("utf-8")
+            state["out"].extend(encoded)
+            if self.once:
+                state["close"] = True
+                break
+
+        if state["out"]:
+            events = selectors.EVENT_WRITE if state["close"] else (selectors.EVENT_READ | selectors.EVENT_WRITE)
+            self.sel.modify(conn, events, data="client")
+
+    def _write_client(self, conn: socket.socket) -> None:
+        state = self.clients.get(conn)
+        if state is None:
+            return
+        if not state["out"]:
+            if state["close"]:
+                self._close_client(conn)
+                if self.once:
+                    self.running = False
+            else:
+                self.sel.modify(conn, selectors.EVENT_READ, data="client")
+            return
+        try:
+            sent = conn.send(state["out"])
+        except BlockingIOError:
+            return
+        except OSError:
+            self._close_client(conn)
+            return
+
+        if sent > 0:
+            del state["out"][:sent]
+        if not state["out"]:
+            if state["close"]:
+                self._close_client(conn)
+                if self.once:
+                    self.running = False
+            else:
+                self.sel.modify(conn, selectors.EVENT_READ, data="client")
+
+    def serve(self) -> int:
+        parent = os.path.dirname(self.sock_path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        if os.path.exists(self.sock_path):
+            probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                probe.settimeout(0.3)
+                probe.connect(self.sock_path)
+                probe.close()
+                print(f"kora-agentd already running on {self.sock_path}", file=sys.stderr)
+                return 0
+            except OSError:
+                try:
+                    os.unlink(self.sock_path)
+                except OSError:
+                    pass
+            finally:
+                try:
+                    probe.close()
+                except OSError:
+                    pass
+
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(self.sock_path)
+        os.chmod(self.sock_path, 0o600)
+        srv.listen(32)
+        srv.setblocking(False)
+        self.srv_sock = srv
+        self.sel.register(srv, selectors.EVENT_READ, data="accept")
+
+        def _stop(_sig: int, _frame: Any) -> None:
+            self.running = False
+
+        signal.signal(signal.SIGINT, _stop)
+        signal.signal(signal.SIGTERM, _stop)
+
+        try:
+            while self.running:
+                events = self.sel.select(timeout=0.5)
+                for key, mask in events:
+                    if key.data == "accept":
+                        self._accept(key.fileobj)  # type: ignore[arg-type]
+                    else:
+                        conn = key.fileobj  # type: ignore[assignment]
+                        if mask & selectors.EVENT_READ:
+                            self._read_client(conn)
+                        if conn in self.clients and (mask & selectors.EVENT_WRITE):
+                            self._write_client(conn)
+        finally:
+            for conn in list(self.clients):
+                self._close_client(conn)
+            try:
+                self.sel.unregister(srv)
+            except (KeyError, ValueError):
+                pass
+            srv.close()
+            self.sel.close()
+            try:
+                if os.path.exists(self.sock_path):
+                    os.unlink(self.sock_path)
+            except OSError:
+                pass
+        return 0
+
+
+def query_status_waybar(sock_path: str) -> int:
+    out = {"text": "✦", "tooltip": "Kora AI Bus: не активна", "class": "idle"}
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        sock.settimeout(0.5)
+        sock.connect(sock_path)
+        sock.sendall(b'{"cmd":"status"}\n')
+        buf = bytearray()
+        while b"\n" not in buf:
+            chunk = sock.recv(4096)
+            if not chunk:
+                break
+            buf.extend(chunk)
+        if buf:
+            resp = json.loads(buf.split(b"\n", 1)[0].decode("utf-8"))
+            if isinstance(resp, dict) and resp.get("ok"):
+                agents = resp.get("data", {}).get("agents") or ["kora-agentd"]
+                out["class"] = "active"
+                out["tooltip"] = "Kora AI: " + ", ".join(str(a) for a in agents)
+    except (OSError, ValueError):
+        pass
+    finally:
+        try:
+            sock.close()
+        except OSError:
+            pass
+    print(json.dumps(out, ensure_ascii=False))
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="Kora AI Agent Bus daemon")
+    ap.add_argument("--socket", help="Override UNIX socket path")
+    ap.add_argument("--status", action="store_true", help="Print Waybar JSON status and exit")
+    ap.add_argument("--once", action="store_true", help="Handle one request and exit")
+    ap.add_argument("--dry-run", action="store_true", help="Do not execute external commands")
+    args = ap.parse_args(argv)
+
+    sock_path = args.socket or os.environ.get("KORA_AGENT_SOCKET") or default_socket_path()
+    if args.status:
+        return query_status_waybar(sock_path)
+
+    return AgentBusServer(sock_path, once=args.once, dry_run=args.dry_run).serve()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

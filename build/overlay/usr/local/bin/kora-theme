@@ -13,7 +13,7 @@ dawn)     D=0; ACC=pink;   BAR="253,247,245"; FG=2a1e22; TB=f9f1ef; TERM=fdf9f8;
 mist)     D=0; ACC=teal;   BAR="244,250,252"; FG=1a2a30; TB=eef6f8; TERM=f8fcfd; HL=1aa3a3;;
 *) echo "unknown theme: $n"; exit 1;;
 esac
-C=~/.config; K=$C/kora; mkdir -p $K $C/gtk-3.0 $C/gtk-4.0 $C/foot $C/hypr $C/mako $C/wofi ~/.local/share/themes/Kora/openbox-3
+C=~/.config; K=$C/kora; mkdir -p $K $C/gtk-3.0 $C/gtk-4.0 $C/foot $C/hypr $C/mako $C/waybar $C/wofi ~/.local/share/themes/Kora/openbox-3
 echo $n > $K/theme
 W=$(cat $K/custom-wallpaper 2>/dev/null); [ -f "$W" ] || W=/usr/share/kora/wallpapers/$n.jpg
 ln -sf "$W" $K/wallpaper
@@ -23,17 +23,35 @@ G=adw-gtk3; [ -d /usr/share/themes/adw-gtk3 ] || G=Adwaita; [ $D = 1 ] && G=$G-d
 I=Papirus; [ $D = 1 ] && I=Papirus-Dark
 SCH=default; [ $D = 1 ] && SCH=prefer-dark
 A="rgba($BAR,.72)"; [ $D = 0 ] && A="rgba($BAR,.80)"
+if [ $D = 1 ]; then AI_IDLE="rgba(238,238,246,.55)"; AI_P2="38bdf8"; VOICE_IDLE="rgba(238,238,246,.72)"; VOICE_MUTED="rgba(238,238,246,.42)"; PRIV_C="34d399"; LOW_BD=45475a
+else AI_IDLE="rgba(30,30,46,.55)"; AI_P2="0284c7"; VOICE_IDLE="rgba(30,30,46,.72)"; VOICE_MUTED="rgba(30,30,46,.42)"; PRIV_C="059669"; LOW_BD=cbd5e1; fi
 
 # panels
 cat > $C/waybar/style.css <<CSS
 *{font-family:Inter,"Material Design Icons","Noto Sans",sans-serif;font-size:13px;color:#$FG;border:none;min-height:0}
 window#waybar{background:$A}
 window#waybar.dock{background:transparent}
-#language,#network,#pulseaudio,#backlight,#battery,#custom-settings,#custom-clock{padding:0 9px}
+#language,#network,#pulseaudio,#backlight,#battery,#custom-voice,#custom-privacy,#custom-ai,#custom-settings,#custom-clock{padding:0 9px}
 #window{padding-left:10px;font-weight:600}
 .dock .modules-center{background:$A;border-radius:20px;padding:4px 8px;border:1px solid rgba(255,255,255,.12)}
 .dock image{padding:4px 7px 8px 7px;border-radius:14px;transition:all 160ms ease}
 .dock image:hover{padding:0 7px 12px 7px;background:rgba(127,127,127,.18)}
+#image-gosuslugi:hover,.dock image.gosuslugi:hover{background:rgba(56,189,248,.28);box-shadow:0 0 6px rgba(56,189,248,.45)}
+@keyframes kora-ai-pulse{0%{color:#$HL}50%{color:#$AI_P2}100%{color:#$HL}}
+@keyframes kora-voice-pulse{0%{color:#ff5f57}50%{color:#ff9f43}100%{color:#ff5f57}}
+#custom-ai{font-weight:600;border-radius:8px;transition:all 200ms ease}
+#custom-ai.active{color:#$HL;animation:kora-ai-pulse 2.4s ease-in-out infinite}
+#custom-ai.idle{color:$AI_IDLE}
+#custom-ai:hover{background:rgba(127,127,127,.18);color:#$FG}
+#custom-voice{font-weight:600;border-radius:8px;transition:all 200ms ease}
+#custom-voice.idle{color:$VOICE_IDLE}
+#custom-voice.recording{color:#ff5f57;background:rgba(255,95,87,.18);animation:kora-voice-pulse 1.2s ease-in-out infinite}
+#custom-voice.muted{color:$VOICE_MUTED}
+#custom-voice:hover{background:rgba(127,127,127,.18);color:#$FG}
+#custom-privacy{font-weight:600;border-radius:8px;transition:all 200ms ease}
+#custom-privacy.inactive{padding:0;margin:0}
+#custom-privacy.active{color:#$PRIV_C;background:rgba(16,185,129,.18)}
+#custom-privacy:hover{background:rgba(127,127,127,.18);color:#$FG}
 tooltip{background:#$TB;border-radius:10px}
 CSS
 # apps (GTK3/GTK4/libadwaita)
@@ -50,7 +68,32 @@ if command -v gsettings >/dev/null; then
 fi
 # terminal, notifications, launcher
 printf "[main]\nfont=monospace:size=11\npad=12x10\n[colors]\nalpha=0.94\nbackground=$TERM\nforeground=$FG\n" > $C/foot/foot.ini
-printf "font=Inter 11\nbackground-color=#${TB}ee\ntext-color=#$FG\nborder-color=#${HL}\nborder-size=1\nborder-radius=12\npadding=12\nmargin=12\ndefault-timeout=5000\n" > $C/mako/config
+cat > $C/mako/config <<MAKO
+font=Inter 11
+background-color=#${TB}ee
+text-color=#$FG
+border-color=#${HL}
+border-size=1
+border-radius=12
+padding=12
+margin=12
+width=340
+height=120
+anchor=top-right
+layer=overlay
+default-timeout=5000
+icons=1
+max-icon-size=40
+markup=1
+
+[urgency=low]
+border-color=#$LOW_BD
+default-timeout=3000
+
+[urgency=high]
+border-color=#ff5f57
+default-timeout=10000
+MAKO
 cat > $C/wofi/style.css <<CSS
 window{background:rgba($BAR,.92);border-radius:16px;border:1px solid rgba(127,127,127,.25);font-family:Inter}
 #input{margin:10px;padding:8px 12px;border-radius:10px;border:none;background:rgba(127,127,127,.15);color:#$FG}

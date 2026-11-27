@@ -1,0 +1,256 @@
+#!/usr/bin/env python3
+"""Kora Intent Bar — wofi HUD client for kora-agentd."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import time
+from typing import Any
+
+CHIPS = (
+    "✦ Kora Doctor",
+    "🔑 Госуслуги / Рутокен",
+    "🌙 Ночной режим",
+    "🔍 Поиск по смыслу",
+    "🎨 Сменить тему",
+    "📶 Wi-Fi и сеть",
+    "🔊 Звук",
+    "☀ Яркость экрана",
+    "🚀 Все приложения",
+)
+
+THEMES = ("night", "ocean", "forest", "sunset", "graphite", "day", "dawn", "mist")
+
+
+def default_socket_path() -> str:
+    rt = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+    return os.path.join(rt, "kora-agents.sock")
+
+
+def notify(title: str, body: str) -> None:
+    if not body or not shutil.which("notify-send"):
+        return
+    try:
+        subprocess.Popen(
+            ["notify-send", "-a", "Kora AI", title, body],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    except OSError:
+        pass
+
+
+def wofi_dmenu(prompt: str, items: tuple[str, ...] | list[str] = ()) -> str | None:
+    if not shutil.which("wofi"):
+        return None
+    try:
+        proc = subprocess.run(
+            ["wofi", "--dmenu", "-i", "-p", prompt],
+            input="\n".join(items),
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+        )
+    except OSError:
+        return None
+    if proc.returncode != 0:
+        return None
+    choice = proc.stdout.strip()
+    return choice or None
+
+
+def launch_drun() -> None:
+    if shutil.which("wofi"):
+        subprocess.Popen(
+            ["wofi", "--show", "drun"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+
+
+def _rpc_once(sock_path: str, payload: dict[str, Any], timeout: float = 10.0) -> dict[str, Any] | None:
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        sock.settimeout(timeout)
+        sock.connect(sock_path)
+        sock.sendall((json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8"))
+        buf = bytearray()
+        while b"\n" not in buf:
+            chunk = sock.recv(4096)
+            if not chunk:
+                break
+            buf.extend(chunk)
+        if not buf:
+            return None
+        return json.loads(buf.split(b"\n", 1)[0].decode("utf-8"))
+    except (OSError, ValueError):
+        return None
+    finally:
+        try:
+            sock.close()
+        except OSError:
+            pass
+
+
+def ensure_agentd_and_send(sock_path: str, payload: dict[str, Any]) -> dict[str, Any] | None:
+    resp = _rpc_once(sock_path, payload)
+    if resp is not None:
+        return resp
+    started = False
+    if shutil.which("systemctl"):
+        try:
+            res = subprocess.run(
+                ["systemctl", "--user", "start", "kora-agentd.service"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=2.0,
+            )
+            started = res.returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            pass
+    if not started and shutil.which("kora-agentd"):
+        try:
+            subprocess.Popen(
+                ["kora-agentd", "--socket", sock_path],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            started = True
+        except OSError:
+            pass
+    if not started:
+        return None
+    for _ in range(8):
+        time.sleep(0.1)
+        if os.path.exists(sock_path):
+            resp = _rpc_once(sock_path, payload)
+            if resp is not None:
+                return resp
+    return None
+
+
+def show_search_results(results: list[dict[str, Any]]) -> None:
+    entries: list[str] = []
+    paths: list[str] = []
+    for item in results[:20]:
+        path = str(item.get("path") or "")
+        if not path:
+            continue
+        snippet = " ".join(str(item.get("snippet") or "").split())[:80]
+        label = f"{os.path.basename(path)} — {snippet}" if snippet else path
+        entries.append(label)
+        paths.append(path)
+    if not entries:
+        notify("Kora Поиск", "Совпадений не найдено")
+        return
+    picked = wofi_dmenu("🔍 Результаты поиска", entries)
+    if picked and picked in entries:
+        target = paths[entries.index(picked)]
+        opener = shutil.which("xdg-open")
+        if opener:
+            subprocess.Popen(
+                [opener, target],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+        else:
+            notify("Kora Поиск", target)
+
+
+def handle_unhandled(query: str, message: str) -> None:
+    tokens = query.strip().split()
+    if tokens:
+        exe = shutil.which(tokens[0])
+        if exe and not tokens[0].startswith("kora-"):
+            subprocess.Popen(
+                [exe] + tokens[1:],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            return
+    if len(tokens) <= 2 and "?" not in query and shutil.which("wofi"):
+        launch_drun()
+        return
+    notify("Kora AI", message or "Команда не распознана")
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="Kora Intent Bar HUD")
+    ap.add_argument("--socket", help="Override kora-agentd UNIX socket path")
+    ap.add_argument("--query", help="Submit a query directly without opening wofi")
+    ap.add_argument("--list", action="store_true", help="Print quick action chips and exit")
+    args = ap.parse_args(argv)
+
+    if args.list:
+        for chip in CHIPS:
+            print(chip)
+        return 0
+
+    query = args.query
+    if query is None:
+        if not shutil.which("wofi"):
+            print("wofi is not installed", file=sys.stderr)
+            return 1
+        query = wofi_dmenu("✦ Спросите Kora или выберите действие", CHIPS)
+        if not query:
+            return 0
+
+    if query == "🚀 Все приложения":
+        launch_drun()
+        return 0
+
+    if query == "🔍 Поиск по смыслу":
+        term = wofi_dmenu("🔍 Что найти в файлах?")
+        if not term:
+            return 0
+        query = f"найди {term}"
+
+    if query == "🎨 Сменить тему":
+        theme = wofi_dmenu("🎨 Выберите тему оформления", THEMES)
+        if not theme:
+            return 0
+        query = f"тема {theme}"
+
+    sock_path = args.socket or os.environ.get("KORA_AGENT_SOCKET") or default_socket_path()
+    resp = ensure_agentd_and_send(sock_path, {"cmd": "intent", "query": query})
+    if resp is None:
+        notify("Kora AI", "Шина агентов kora-agentd недоступна")
+        if args.query is None:
+            launch_drun()
+        return 1
+
+    if resp.get("ok"):
+        action = str(resp.get("action") or "")
+        results = resp.get("data", {}).get("results")
+        if action == "search" and isinstance(results, list) and args.query is None:
+            show_search_results(results)
+        elif action not in ("nightlight", "nightlight_on", "nightlight_off") or not resp.get("data", {}).get("executed"):
+            notify("Kora AI", str(resp.get("message") or "Готово"))
+        if args.query is not None:
+            print(json.dumps(resp, ensure_ascii=False))
+        return 0
+
+    if args.query is not None:
+        print(json.dumps(resp, ensure_ascii=False))
+        return 1
+    handle_unhandled(query, str(resp.get("message") or ""))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

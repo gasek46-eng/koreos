@@ -1,0 +1,15 @@
+[Unit]
+Description=Kora OS zram compressed swap setup
+After=local-fs.target systemd-modules-load.service zramswap.service
+Before=swap.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+Environment=ALGO=zstd PERCENT=150 PRIORITY=100
+EnvironmentFile=-/etc/default/zramswap
+ExecStart=/bin/sh -c 'grep -q "^/dev/zram" /proc/swaps && exit 0; modprobe -q zram || true; udevadm settle 2>/dev/null || true; [ -b /dev/zram0 ] || exit 0; set -- $$(grep "^MemTotal:" /proc/meminfo); [ -n "$$2" ] || exit 0; SIZE=$$(($$2 * 1024 * $${PERCENT:-150} / 100)); echo 1 > /sys/block/zram0/reset 2>/dev/null || true; echo "$${ALGO:-zstd}" > /sys/block/zram0/comp_algorithm 2>/dev/null || true; echo "$$SIZE" > /sys/block/zram0/disksize && mkswap -q /dev/zram0 && swapon -p "$${PRIORITY:-100}" /dev/zram0'
+ExecStop=/bin/sh -c 'swapoff /dev/zram0 2>/dev/null || true'
+
+[Install]
+WantedBy=multi-user.target

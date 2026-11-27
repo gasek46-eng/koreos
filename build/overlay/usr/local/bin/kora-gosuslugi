@@ -1,0 +1,50 @@
+#!/bin/bash
+# On-demand launcher for Gosuslugi / RU crypto stack.
+set -euo pipefail
+
+URL="${1:-https://lk.gosuslugi.ru}"
+RU_MOD=$(command -v kora-ru-module 2>/dev/null || printf '%s/kora-ru-module' "$(cd "$(dirname "$0")" && pwd)")
+
+if [ -n "${KORA_TEST_ROOT:-}" ]; then
+  FLAG_FILE="${KORA_TEST_ROOT}/.config/kora/ru-module.enabled"
+  [ -f "$FLAG_FILE" ] || "$RU_MOD" enable
+  echo "kora-gosuslugi (test mode): $URL"
+  exit 0
+fi
+
+CONFIG_HOME="${XDG_CONFIG_HOME:-$HOME/.config}"
+FLAG_FILE="$CONFIG_HOME/kora/ru-module.enabled"
+
+if [ ! -f "$FLAG_FILE" ]; then
+  if ! "$RU_MOD" enable; then
+    command -v notify-send >/dev/null 2>&1 && notify-send -u normal -a "Kora РФ" "Госуслуги" "Не удалось включить модуль РФ." || true
+    exit 1
+  fi
+fi
+
+find_chromium_gost() {
+  if command -v chromium-gost >/dev/null 2>&1; then
+    command -v chromium-gost
+    return 0
+  fi
+  if [ -x /opt/chromium-gost/chrome ]; then
+    echo "/opt/chromium-gost/chrome"
+    return 0
+  fi
+  return 1
+}
+
+if ! BROWSER_BIN=$(find_chromium_gost); then
+  if [ -n "${WAYLAND_DISPLAY:-}${DISPLAY:-}" ] && command -v foot >/dev/null 2>&1; then
+    foot -T "Kora: Установка стека Госуслуги и ЭЦП" "$RU_MOD" install-stack || true
+  else
+    "$RU_MOD" install-stack || true
+  fi
+
+  if ! BROWSER_BIN=$(find_chromium_gost); then
+    command -v notify-send >/dev/null 2>&1 && notify-send -u normal -a "Kora РФ" "Chromium-Gost не установлен" "Завершите установку стека РФ в настройках для входа на Госуслуги." || true
+    exit 1
+  fi
+fi
+
+exec "$BROWSER_BIN" "$URL"

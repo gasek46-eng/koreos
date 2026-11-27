@@ -13,6 +13,9 @@
   "pulseaudio",
   "backlight",
   "battery",
+  "custom/voice",
+  "custom/privacy",
+  "custom/ai",
   "custom/settings",
   "custom/clock"
  ],
@@ -73,6 +76,27 @@
   "states": {
    "warning": 20
   }
+ },
+ "custom/voice": {
+  "exec": "kora-voice --waybar",
+  "interval": 2,
+  "return-type": "json",
+  "format": "{}",
+  "on-click": "kora-voice --toggle"
+ },
+ "custom/privacy": {
+  "exec": "kora-privacy --waybar",
+  "interval": 3,
+  "return-type": "json",
+  "format": "{}",
+  "on-click": "kora-privacy toggle"
+ },
+ "custom/ai": {
+  "exec": "kora-agentd --status",
+  "interval": 5,
+  "return-type": "json",
+  "format": "{}",
+  "on-click": "kora-intent-bar"
  },
  "custom/settings": {
   "format": "󰒓",

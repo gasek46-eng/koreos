@@ -1,0 +1,12 @@
+[Unit]
+Description=Kora Periodic Semantic File Indexer Timer
+StopWhenUnneeded=true
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=30min
+Persistent=true
+Unit=kora-semantic.service
+
+[Install]
+WantedBy=timers.target

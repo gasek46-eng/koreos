@@ -5,8 +5,8 @@ L=$(nmcli -t -f IN-USE,SSID,SIGNAL,SECURITY dev wifi list --rescan yes 2>/dev/nu
 T=$( [ "$st" = enabled ] && echo "⏻ Выключить Wi-Fi" || echo "⏻ Включить Wi-Fi")
 c=$(printf '%s\n%s\n⚙ Расширенные настройки' "$L" "$T" | sed '/^$/d' | wofi --dmenu -i -p "Wi-Fi") || exit 0
 case "$c" in
-*"Выключить Wi-Fi") nmcli radio wifi off; n "Выключен";; *"Включить Wi-Fi") nmcli radio wifi on; n "Включён";;
-*"Расширенные"*) nm-connection-editor;;
+*"Выключить Wi-Fi") nmcli radio wifi off; n "Выключен";; *"Включить Wi-Fi") rfkill unblock wifi 2>/dev/null || true; nmcli radio wifi on; n "Включён";;
+*"Расширенные"*) command -v nm-connection-editor >/dev/null 2>&1 && nm-connection-editor || foot -e nmtui;;
 *) s=$(echo "$c" | sed -E 's/^(✔|  ) //; s/  [0-9]+%.*$//')
    if nmcli -t -f NAME con show | grep -qx "$s"; then nmcli con up id "$s" >/dev/null && n "Подключено: $s" || n "Не удалось: $s"
    elif echo "$c" | grep -q 🔒; then p=$(wofi --dmenu --password -p "Пароль для $s" </dev/null) || exit 0

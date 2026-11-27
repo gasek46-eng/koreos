@@ -1,0 +1,10 @@
+[Unit]
+Description=Kora AI Microagents Resource Slice
+Before=slices.target
+
+[Slice]
+MemoryHigh=250M
+MemoryMax=350M
+MemorySwapMax=50M
+CPUWeight=20
+IOWeight=10

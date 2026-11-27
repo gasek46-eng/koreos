@@ -1,0 +1,897 @@
+#!/usr/bin/env python3
+"""Kora Code — lightweight GTK4/Libadwaita code editor with local MCP AI sidebar.
+
+Usage:
+  kora-code [FILE]
+  kora-code --check
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import threading
+from pathlib import Path
+from typing import Any
+
+APP_ID = "os.kora.Code"
+APP_TITLE = "Kora Code"
+
+try:
+    import gi
+except ModuleNotFoundError:
+    gi = None  # type: ignore[assignment]
+
+_HAS_GTK = False
+_GTK_IMPORT_ERROR: str | None = None
+Gtk: Any = None
+Adw: Any = None
+GLib: Any = None
+Gio: Any = None
+Gdk: Any = None
+
+
+def ensure_gtk_imported() -> tuple[bool, str]:
+    """Import GTK4 and Libadwaita bindings without opening a display."""
+    global _HAS_GTK, _GTK_IMPORT_ERROR, Gtk, Adw, GLib, Gio, Gdk
+    if _HAS_GTK:
+        return True, f"Gtk {Gtk.get_major_version()}.{Gtk.get_minor_version()}, Adw {Adw.get_major_version()}.{Adw.get_minor_version()}"
+    if gi is None:
+        return False, "PyGObject (gi) is not installed in this environment"
+    try:
+        gi.require_version("Gtk", "4.0")
+        gi.require_version("Adw", "1")
+        from gi.repository import Adw as _Adw, Gdk as _Gdk, Gio as _Gio, GLib as _GLib, Gtk as _Gtk
+
+        Gtk, Adw, GLib, Gio, Gdk = _Gtk, _Adw, _GLib, _Gio, _Gdk
+        _HAS_GTK = True
+        return True, f"Gtk {Gtk.get_major_version()}.{Gtk.get_minor_version()}, Adw {Adw.get_major_version()}.{Adw.get_minor_version()}"
+    except (ValueError, ImportError) as exc:
+        _GTK_IMPORT_ERROR = str(exc)
+        return False, _GTK_IMPORT_ERROR
+
+
+def find_mcp_binary() -> str | None:
+    override = os.environ.get("KORA_CODE_MCP", "").strip()
+    if override and os.path.isfile(override) and os.access(override, os.X_OK):
+        return override
+    sibling = Path(__file__).resolve().with_name("kora-code-mcp")
+    if sibling.is_file() and os.access(sibling, os.X_OK):
+        return str(sibling)
+    found = shutil.which("kora-code-mcp")
+    if found:
+        return found
+    default = Path("/usr/local/bin/kora-code-mcp")
+    if default.is_file() and os.access(default, os.X_OK):
+        return str(default)
+    return None
+
+
+def find_slm_ctl() -> str | None:
+    override = os.environ.get("KORA_SLM_CTL", "").strip()
+    if override and os.path.isfile(override) and os.access(override, os.X_OK):
+        return override
+    found = shutil.which("kora-slm-ctl")
+    if found:
+        return found
+    default = Path("/usr/local/bin/kora-slm-ctl")
+    if default.is_file() and os.access(default, os.X_OK):
+        return str(default)
+    return None
+
+
+def detect_language(path: Path | None) -> str:
+    if not path:
+        return "Plain Text"
+    return {
+        ".py": "Python",
+        ".sh": "Shell",
+        ".bash": "Bash",
+        ".js": "JavaScript",
+        ".ts": "TypeScript",
+        ".c": "C",
+        ".h": "C/C++",
+        ".cpp": "C++",
+        ".rs": "Rust",
+        ".go": "Go",
+        ".json": "JSON",
+        ".md": "Markdown",
+        ".css": "CSS",
+        ".svg": "SVG",
+        ".xml": "XML",
+        ".yml": "YAML",
+        ".yaml": "YAML",
+    }.get(path.suffix.lower(), "Plain Text")
+
+
+_HUNK_RE = re.compile(r"^@@\s+-(\d+)(?:,(\d+))?\s+\+(\d+)(?:,(\d+))?\s+@@")
+
+
+def apply_unified_diff(original_text: str, diff_text: str) -> str:
+    """Apply a unified diff cleanly to original_text and return patched text."""
+    diff_lines = diff_text.splitlines()
+    hunks: list[tuple[int, list[str], list[str], bool, str]] = []
+    i = 0
+    while i < len(diff_lines):
+        m = _HUNK_RE.match(diff_lines[i])
+        if not m:
+            i += 1
+            continue
+        old_start = int(m.group(1))
+        i += 1
+        old_chunk: list[str] = []
+        new_chunk: list[str] = []
+        no_trailing_nl = False
+        last_tag = ""
+        while i < len(diff_lines):
+            line = diff_lines[i]
+            if _HUNK_RE.match(line) or line.startswith(("diff ", "--- ", "+++ ")):
+                break
+            if line.startswith("\\ No newline at end of file"):
+                if last_tag in ("+", " "):
+                    no_trailing_nl = True
+                i += 1
+                continue
+            if line.startswith(" "):
+                content = line[1:]
+                old_chunk.append(content)
+                new_chunk.append(content)
+                last_tag = " "
+            elif line.startswith("-"):
+                old_chunk.append(line[1:])
+                last_tag = "-"
+            elif line.startswith("+"):
+                new_chunk.append(line[1:])
+                last_tag = "+"
+            elif line == "":
+                old_chunk.append("")
+                new_chunk.append("")
+                last_tag = " "
+            else:
+                break
+            i += 1
+        hunks.append((old_start, old_chunk, new_chunk, no_trailing_nl, last_tag))
+
+    if not hunks:
+        raise ValueError("No valid unified diff hunks found")
+
+    orig_has_trailing_nl = original_text.endswith("\n")
+    orig_lines = original_text.splitlines()
+    out_lines: list[str] = []
+    cursor = 0
+    final_no_nl = False
+    final_last_tag = ""
+
+    for old_start, old_chunk, new_chunk, hunk_no_nl, hunk_last_tag in hunks:
+        expected = max(0, old_start - 1) if old_start > 0 else cursor
+        match_pos = _find_hunk_position(orig_lines, old_chunk, expected, cursor)
+        if match_pos is None:
+            raise ValueError(f"Diff hunk at line {old_start} does not match current buffer")
+        out_lines.extend(orig_lines[cursor:match_pos])
+        out_lines.extend(new_chunk)
+        cursor = match_pos + len(old_chunk)
+        final_no_nl = hunk_no_nl
+        final_last_tag = hunk_last_tag
+
+    out_lines.extend(orig_lines[cursor:])
+    if not out_lines:
+        return ""
+    result = "\n".join(out_lines)
+    if final_no_nl:
+        trailing_nl = False
+    elif cursor < len(orig_lines) or final_last_tag == " ":
+        trailing_nl = orig_has_trailing_nl
+    else:
+        trailing_nl = True
+    return result + ("\n" if trailing_nl else "")
+
+
+def _find_hunk_position(
+    orig_lines: list[str],
+    old_chunk: list[str],
+    expected: int,
+    min_pos: int,
+) -> int | None:
+    if not old_chunk:
+        return max(min_pos, min(expected, len(orig_lines)))
+
+    max_pos = len(orig_lines) - len(old_chunk)
+    if max_pos < min_pos:
+        return None
+
+    def _matches(pos: int) -> bool:
+        return pos >= min_pos and pos <= max_pos and orig_lines[pos : pos + len(old_chunk)] == old_chunk
+
+    clamped = max(min_pos, min(expected, max_pos))
+    if _matches(clamped):
+        return clamped
+    for delta in range(1, 32):
+        if _matches(clamped - delta):
+            return clamped - delta
+        if _matches(clamped + delta):
+            return clamped + delta
+    return None
+
+
+class MCPClient:
+    """Lightweight JSON-RPC 2.0 MCP client (stdio subprocess or UNIX socket) with SLM fallback."""
+
+    def __init__(self, socket_path: str | None = None) -> None:
+        self.socket_path = socket_path
+        self._req_id = 0
+
+    def _next_id(self) -> int:
+        self._req_id += 1
+        return self._req_id
+
+    def call_tool(self, name: str, arguments: dict[str, Any], timeout: float = 35.0) -> dict[str, Any]:
+        """Call a tool on kora-code-mcp, falling back to kora-slm-ctl if MCP is unavailable."""
+        if self.socket_path:
+            try:
+                return self._call_socket(name, arguments, timeout)
+            except Exception as exc:
+                return self._fallback_slm(name, arguments, f"MCP socket error: {exc}")
+
+        mcp_bin = find_mcp_binary()
+        if mcp_bin:
+            try:
+                return self._call_stdio(mcp_bin, name, arguments, timeout)
+            except Exception as exc:
+                return self._fallback_slm(name, arguments, f"MCP stdio error: {exc}")
+
+        return self._fallback_slm(name, arguments, "kora-code-mcp binary not found")
+
+    def _run_session(self, send_fn: Any, recv_fn: Any, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        init_req = {
+            "jsonrpc": "2.0",
+            "id": self._next_id(),
+            "method": "initialize",
+            "params": {"protocolVersion": "2024-11-05", "clientInfo": {"name": "kora-code", "version": "0.5.0"}},
+        }
+        send_fn(init_req)
+        init_resp = recv_fn()
+        if "error" in init_resp:
+            raise RuntimeError(init_resp["error"].get("message", "initialize failed"))
+
+        send_fn({"jsonrpc": "2.0", "method": "notifications/initialized"})
+
+        call_id = self._next_id()
+        send_fn({
+            "jsonrpc": "2.0",
+            "id": call_id,
+            "method": "tools/call",
+            "params": {"name": name, "arguments": arguments},
+        })
+        call_resp = recv_fn()
+        if "error" in call_resp:
+            raise RuntimeError(call_resp["error"].get("message", "tools/call failed"))
+        return call_resp.get("result") or {}
+
+    def _call_stdio(self, mcp_bin: str, name: str, arguments: dict[str, Any], timeout: float) -> dict[str, Any]:
+        proc = subprocess.Popen(
+            [mcp_bin],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        assert proc.stdin is not None and proc.stdout is not None
+
+        def send(obj: dict[str, Any]) -> None:
+            proc.stdin.write((json.dumps(obj, ensure_ascii=False) + "\n").encode("utf-8"))
+            proc.stdin.flush()
+
+        def recv() -> dict[str, Any]:
+            line = proc.stdout.readline()
+            if not line:
+                stderr = proc.stderr.read().decode("utf-8", errors="replace") if proc.stderr else ""
+                raise EOFError(f"kora-code-mcp closed stdout ({stderr.strip()})")
+            return json.loads(line.decode("utf-8"))
+
+        try:
+            return self._run_session(send, recv, name, arguments)
+        finally:
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=min(timeout, 2.0))
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=1.0)
+
+    def _call_socket(self, name: str, arguments: dict[str, Any], timeout: float) -> dict[str, Any]:
+        assert self.socket_path is not None
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+            sock.settimeout(timeout)
+            sock.connect(self.socket_path)
+            reader = sock.makefile("rb")
+            writer = sock.makefile("wb")
+
+            def send(obj: dict[str, Any]) -> None:
+                writer.write((json.dumps(obj, ensure_ascii=False) + "\n").encode("utf-8"))
+                writer.flush()
+
+            def recv() -> dict[str, Any]:
+                line = reader.readline()
+                if not line:
+                    raise EOFError("MCP socket closed")
+                return json.loads(line.decode("utf-8"))
+
+            try:
+                return self._run_session(send, recv, name, arguments)
+            finally:
+                reader.close()
+                writer.close()
+
+    def _fallback_slm(self, name: str, arguments: dict[str, Any], mcp_reason: str) -> dict[str, Any]:
+        slm = find_slm_ctl()
+        if not slm:
+            return {
+                "content": [{"type": "text", "text": f"[{mcp_reason}; kora-slm-ctl unavailable]"}],
+                "structuredContent": {"fallback": True, "slm_used": False},
+                "isError": False,
+            }
+        code = str(arguments.get("code") or arguments.get("prefix") or "")
+        instruction = str(arguments.get("instruction") or arguments.get("question") or name)
+        prompt = f"Task ({name}): {instruction}\n\n{code[:4000]}"
+        try:
+            res = subprocess.run([slm, "query", "--text", prompt], capture_output=True, text=True, timeout=30)
+            out = (res.stdout or res.stderr or "").strip()
+            return {
+                "content": [{"type": "text", "text": out or "No response from SLM"}],
+                "structuredContent": {"fallback": res.returncode != 0, "slm_used": res.returncode == 0},
+                "isError": False,
+            }
+        except Exception as exc:
+            return {
+                "content": [{"type": "text", "text": f"[{mcp_reason}; SLM call failed: {exc}]"}],
+                "structuredContent": {"fallback": True, "slm_used": False},
+                "isError": False,
+            }
+
+
+# Import GTK/Adw classes cleanly when PyGObject is available (without opening any display)
+if gi is not None:
+    ensure_gtk_imported()
+
+if _HAS_GTK:
+
+    class KoraCodeWindow(Adw.ApplicationWindow):
+        """Main editor window with monospace TextView and AI Assistant sidebar."""
+
+        def __init__(self, app: Adw.Application, mcp_socket: str | None = None) -> None:
+            super().__init__(application=app, title=APP_TITLE, default_width=980, default_height=660)
+            self.current_path: Path | None = None
+            self.mcp_client = MCPClient(socket_path=mcp_socket)
+            self.pending_diff: str = ""
+            self.pending_new_content: str | None = None
+            self.pending_completion: str = ""
+            self._busy = False
+
+            self._build_ui()
+            self._install_shortcuts()
+            self._update_title()
+            self._update_cursor_status()
+
+        def _build_ui(self) -> None:
+            self.toast_overlay = Adw.ToastOverlay()
+            toolbar_view = Adw.ToolbarView()
+
+            header = Adw.HeaderBar()
+            self.win_title = Adw.WindowTitle(title="Untitled", subtitle=APP_TITLE)
+            header.set_title_widget(self.win_title)
+
+            btn_new = Gtk.Button(icon_name="document-new-symbolic", tooltip_text="New file (Ctrl+N)")
+            btn_new.connect("clicked", lambda *_: self.new_file())
+            btn_open = Gtk.Button(icon_name="document-open-symbolic", tooltip_text="Open file (Ctrl+O)")
+            btn_open.connect("clicked", lambda *_: self.prompt_open())
+            btn_save = Gtk.Button(icon_name="document-save-symbolic", tooltip_text="Save file (Ctrl+S)")
+            btn_save.connect("clicked", lambda *_: self.save_file(save_as=False))
+            btn_save_as = Gtk.Button(icon_name="document-save-as-symbolic", tooltip_text="Save As (Ctrl+Shift+S)")
+            btn_save_as.connect("clicked", lambda *_: self.save_file(save_as=True))
+
+            header.pack_start(btn_new)
+            header.pack_start(btn_open)
+            header.pack_start(btn_save)
+            header.pack_start(btn_save_as)
+
+            self.ai_toggle = Gtk.ToggleButton(
+                child=Adw.ButtonContent(icon_name="applications-science-symbolic", label="AI"),
+                active=True,
+                tooltip_text="Toggle AI Assistant sidebar (Ctrl+K)",
+            )
+            self.ai_toggle.connect("toggled", self._on_toggle_sidebar)
+            header.pack_end(self.ai_toggle)
+            toolbar_view.add_top_bar(header)
+
+            # Editor pane
+            self.buffer = Gtk.TextBuffer()
+            self.buffer.connect("modified-changed", lambda *_: self._update_title())
+            self.buffer.connect("mark-set", lambda *_: self._update_cursor_status())
+            self.buffer.connect("changed", lambda *_: self._update_cursor_status())
+
+            self.text_view = Gtk.TextView(buffer=self.buffer)
+            self.text_view.set_monospace(True)
+            self.text_view.set_wrap_mode(Gtk.WrapMode.NONE)
+            self.text_view.set_left_margin(12)
+            self.text_view.set_right_margin(12)
+            self.text_view.set_top_margin(10)
+            self.text_view.set_bottom_margin(10)
+            self.text_view.add_css_class("kora-editor")
+
+            ed_scroll = Gtk.ScrolledWindow(hexpand=True, vexpand=True)
+            ed_scroll.set_child(self.text_view)
+
+            self.status_label = Gtk.Label(xalign=0, margin_start=10, margin_end=10, margin_top=4, margin_bottom=4)
+            self.status_label.add_css_class("dim-label")
+            self.status_label.add_css_class("caption")
+
+            editor_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, hexpand=True, vexpand=True)
+            editor_box.append(ed_scroll)
+            editor_box.append(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL))
+            editor_box.append(self.status_label)
+
+            # AI Assistant sidebar
+            self.sidebar_box = self._build_ai_sidebar()
+
+            self.paned = Gtk.Paned(
+                orientation=Gtk.Orientation.HORIZONTAL,
+                start_child=editor_box,
+                end_child=self.sidebar_box,
+                shrink_start_child=False,
+                shrink_end_child=False,
+                resize_start_child=True,
+                resize_end_child=False,
+                position=620,
+            )
+
+            toolbar_view.set_content(self.paned)
+            self.toast_overlay.set_child(toolbar_view)
+            self.set_content(self.toast_overlay)
+
+        def _build_ai_sidebar(self) -> Gtk.Box:
+            box = Gtk.Box(
+                orientation=Gtk.Orientation.VERTICAL,
+                spacing=8,
+                margin_start=10,
+                margin_end=10,
+                margin_top=10,
+                margin_bottom=10,
+            )
+            box.set_size_request(330, -1)
+
+            top_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            title = Gtk.Label(label="AI Assistant", xalign=0, hexpand=True)
+            title.add_css_class("heading")
+            self.ai_status_label = Gtk.Label(label="MCP ready" if find_mcp_binary() else "SLM fallback")
+            self.ai_status_label.add_css_class("dim-label")
+            self.ai_status_label.add_css_class("caption")
+            top_row.append(title)
+            top_row.append(self.ai_status_label)
+            box.append(top_row)
+
+            quick_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            self.btn_explain = Gtk.Button(label="Explain", hexpand=True)
+            self.btn_explain.connect("clicked", lambda *_: self.run_ai("explain_code"))
+            self.btn_complete = Gtk.Button(label="Complete", hexpand=True)
+            self.btn_complete.connect("clicked", lambda *_: self.run_ai("complete_code"))
+            self.btn_diff = Gtk.Button(label="Propose Diff", hexpand=True)
+            self.btn_diff.connect("clicked", lambda *_: self.run_ai("propose_diff"))
+            quick_row.append(self.btn_explain)
+            quick_row.append(self.btn_complete)
+            quick_row.append(self.btn_diff)
+            box.append(quick_row)
+
+            prompt_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            self.prompt_entry = Gtk.Entry(
+                hexpand=True,
+                placeholder_text="Describe edit or ask question…",
+            )
+            self.prompt_entry.connect("activate", lambda *_: self._on_prompt_submit())
+            self.btn_send = Gtk.Button(label="Ask")
+            self.btn_send.add_css_class("suggested-action")
+            self.btn_send.connect("clicked", lambda *_: self._on_prompt_submit())
+            prompt_row.append(self.prompt_entry)
+            prompt_row.append(self.btn_send)
+            box.append(prompt_row)
+
+            self.ai_buffer = Gtk.TextBuffer()
+            self.ai_view = Gtk.TextView(buffer=self.ai_buffer, editable=False, cursor_visible=False)
+            self.ai_view.set_monospace(True)
+            self.ai_view.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
+            self.ai_view.set_left_margin(8)
+            self.ai_view.set_right_margin(8)
+            self.ai_view.set_top_margin(8)
+            self.ai_view.set_bottom_margin(8)
+            self.ai_view.add_css_class("kora-ai-output")
+
+            ai_scroll = Gtk.ScrolledWindow(hexpand=True, vexpand=True)
+            ai_scroll.set_child(self.ai_view)
+            box.append(ai_scroll)
+
+            action_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            self.apply_diff_btn = Gtk.Button(label="Apply Diff", sensitive=False, hexpand=True)
+            self.apply_diff_btn.add_css_class("suggested-action")
+            self.apply_diff_btn.connect("clicked", lambda *_: self.apply_pending_diff())
+
+            self.insert_btn = Gtk.Button(label="Insert", sensitive=False)
+            self.insert_btn.connect("clicked", lambda *_: self.insert_completion())
+
+            btn_clear = Gtk.Button(label="Clear")
+            btn_clear.connect("clicked", lambda *_: self._clear_ai_output())
+
+            action_row.append(self.apply_diff_btn)
+            action_row.append(self.insert_btn)
+            action_row.append(btn_clear)
+            box.append(action_row)
+            return box
+
+        def _install_shortcuts(self) -> None:
+            sc = Gtk.ShortcutController()
+            sc.set_scope(Gtk.ShortcutScope.WINDOW)
+            bindings = [
+                ("<Control>n", lambda *_: self.new_file()),
+                ("<Control>o", lambda *_: self.prompt_open()),
+                ("<Control>s", lambda *_: self.save_file(save_as=False)),
+                ("<Control><Shift>s", lambda *_: self.save_file(save_as=True)),
+                ("<Control>k", lambda *_: self.ai_toggle.set_active(not self.ai_toggle.get_active())),
+            ]
+            for accel, fn in bindings:
+                trigger = Gtk.ShortcutTrigger.parse_string(accel)
+                action = Gtk.CallbackAction.new(lambda _w, _args, cb=fn: (cb(), True)[1])
+                sc.add_shortcut(Gtk.Shortcut.new(trigger, action))
+            self.add_controller(sc)
+
+        def _on_toggle_sidebar(self, btn: Gtk.ToggleButton) -> None:
+            self.sidebar_box.set_visible(btn.get_active())
+
+        def toast(self, message: str) -> None:
+            self.toast_overlay.add_toast(Adw.Toast.new(message))
+
+        def _get_buffer_text(self) -> str:
+            start, end = self.buffer.get_bounds()
+            return self.buffer.get_text(start, end, True)
+
+        def _update_title(self) -> None:
+            name = self.current_path.name if self.current_path else "Untitled"
+            mod = "• " if self.buffer.get_modified() else ""
+            self.win_title.set_title(f"{mod}{name}")
+            self.win_title.set_subtitle(str(self.current_path.parent) if self.current_path else APP_TITLE)
+            self.set_title(f"{mod}{name} — {APP_TITLE}")
+
+        def _update_cursor_status(self) -> None:
+            it = self.buffer.get_iter_at_mark(self.buffer.get_insert())
+            line = it.get_line() + 1
+            col = it.get_line_offset() + 1
+            lang = detect_language(self.current_path)
+            mod = "Modified" if self.buffer.get_modified() else "Saved"
+            self.status_label.set_text(f"Ln {line}, Col {col}  ·  {lang}  ·  UTF-8  ·  {mod}")
+
+        def new_file(self) -> None:
+            self.current_path = None
+            self.buffer.set_text("")
+            self.buffer.set_modified(False)
+            self._update_title()
+            self._update_cursor_status()
+
+        def open_path(self, path: Path) -> None:
+            try:
+                content = path.read_text(encoding="utf-8", errors="replace")
+            except OSError as exc:
+                self.toast(f"Failed to open {path.name}: {exc}")
+                return
+            self.current_path = path
+            self.buffer.set_text(content)
+            self.buffer.set_modified(False)
+            self._update_title()
+            self._update_cursor_status()
+
+        def _write_path(self, path: Path) -> None:
+            text = self._get_buffer_text()
+            try:
+                path.write_text(text, encoding="utf-8")
+            except OSError as exc:
+                self.toast(f"Failed to save {path.name}: {exc}")
+                return
+            self.current_path = path
+            self.buffer.set_modified(False)
+            self._update_title()
+            self._update_cursor_status()
+            self.toast(f"Saved {path.name}")
+
+        def prompt_open(self) -> None:
+            if hasattr(Gtk, "FileDialog"):
+                dlg = Gtk.FileDialog(title="Open File")
+
+                def on_done(d: Any, res: Any) -> None:
+                    try:
+                        gfile = d.open_finish(res)
+                        if gfile and gfile.get_path():
+                            self.open_path(Path(gfile.get_path()))
+                    except Exception:
+                        pass
+
+                dlg.open(self, None, on_done)
+                return
+
+            chooser = Gtk.FileChooserNative.new("Open File", self, Gtk.FileChooserAction.OPEN, "Open", "Cancel")
+
+            def on_resp(dlg: Any, resp: int) -> None:
+                if resp == Gtk.ResponseType.ACCEPT and dlg.get_file():
+                    self.open_path(Path(dlg.get_file().get_path()))
+                dlg.destroy()
+
+            chooser.connect("response", on_resp)
+            chooser.show()
+
+        def save_file(self, *, save_as: bool = False) -> None:
+            if self.current_path and not save_as:
+                self._write_path(self.current_path)
+                return
+            if hasattr(Gtk, "FileDialog"):
+                dlg = Gtk.FileDialog(title="Save File")
+                if self.current_path:
+                    dlg.set_initial_name(self.current_path.name)
+
+                def on_done(d: Any, res: Any) -> None:
+                    try:
+                        gfile = d.save_finish(res)
+                        if gfile and gfile.get_path():
+                            self._write_path(Path(gfile.get_path()))
+                    except Exception:
+                        pass
+
+                dlg.save(self, None, on_done)
+                return
+
+            chooser = Gtk.FileChooserNative.new("Save File", self, Gtk.FileChooserAction.SAVE, "Save", "Cancel")
+
+            def on_resp(dlg: Any, resp: int) -> None:
+                if resp == Gtk.ResponseType.ACCEPT and dlg.get_file():
+                    self._write_path(Path(dlg.get_file().get_path()))
+                dlg.destroy()
+
+            chooser.connect("response", on_resp)
+            chooser.show()
+
+        def _on_prompt_submit(self) -> None:
+            text = self.prompt_entry.get_text().strip()
+            if not text:
+                return
+            if text.endswith("?"):
+                self.run_ai("explain_code", instruction=text)
+            else:
+                self.run_ai("propose_diff", instruction=text)
+
+        def _set_ai_busy(self, busy: bool, status_text: str) -> None:
+            self._busy = busy
+            for w in (self.btn_explain, self.btn_complete, self.btn_diff, self.btn_send):
+                w.set_sensitive(not busy)
+            self.ai_status_label.set_text(status_text)
+
+        def _clear_ai_output(self) -> None:
+            self.ai_buffer.set_text("")
+            self.pending_diff = ""
+            self.pending_new_content = None
+            self.pending_completion = ""
+            self.apply_diff_btn.set_sensitive(False)
+            self.insert_btn.set_sensitive(False)
+
+        def run_ai(self, tool_name: str, instruction: str | None = None) -> None:
+            if self._busy:
+                return
+
+            full_text = self._get_buffer_text()
+            bounds = self.buffer.get_selection_bounds()
+            selected_text = self.buffer.get_text(bounds[0], bounds[1], True) if bounds else ""
+            path_str = str(self.current_path) if self.current_path else None
+
+            args: dict[str, Any] = {}
+            if path_str:
+                args["path"] = path_str
+
+            if tool_name == "explain_code":
+                args["code"] = selected_text or full_text
+                q = (instruction or self.prompt_entry.get_text()).strip()
+                if q:
+                    args["question"] = q
+            elif tool_name == "complete_code":
+                it = self.buffer.get_iter_at_mark(self.buffer.get_insert())
+                start, end = self.buffer.get_bounds()
+                args["prefix"] = self.buffer.get_text(start, it, True)
+                args["suffix"] = self.buffer.get_text(it, end, True)
+                args["language"] = detect_language(self.current_path)
+            elif tool_name == "propose_diff":
+                instr = (instruction or self.prompt_entry.get_text()).strip() or "Improve readability and fix issues"
+                args["instruction"] = instr
+                args["code"] = full_text
+            else:
+                return
+
+            self._set_ai_busy(True, "Running…")
+            self.apply_diff_btn.set_sensitive(False)
+            self.insert_btn.set_sensitive(False)
+
+            def worker() -> None:
+                res = self.mcp_client.call_tool(tool_name, args)
+                GLib.idle_add(self._on_ai_complete, tool_name, res)
+
+            threading.Thread(target=worker, daemon=True).start()
+
+        def _on_ai_complete(self, tool_name: str, res: dict[str, Any]) -> bool:
+            text_out = ""
+            content = res.get("content") or []
+            if isinstance(content, list) and content:
+                text_out = str(content[0].get("text") or "")
+            structured = res.get("structuredContent") or {}
+
+            self.ai_buffer.set_text(text_out or "(empty response)")
+            self.pending_diff = str(structured.get("diff") or "")
+            new_c = structured.get("new_content")
+            self.pending_new_content = new_c if isinstance(new_c, str) else None
+            self.pending_completion = str(structured.get("completion") or "")
+
+            can_apply = bool(self.pending_diff.strip() or self.pending_new_content is not None)
+            self.apply_diff_btn.set_sensitive(can_apply)
+            self.insert_btn.set_sensitive(tool_name == "complete_code" and bool(self.pending_completion))
+
+            if structured.get("fallback"):
+                self._set_ai_busy(False, "SLM unavailable")
+            else:
+                self._set_ai_busy(False, "MCP ready")
+            return False
+
+        def apply_pending_diff(self) -> None:
+            current = self._get_buffer_text()
+            if self.pending_diff.strip():
+                try:
+                    patched = apply_unified_diff(current, self.pending_diff)
+                except ValueError as exc:
+                    if self.pending_new_content is not None:
+                        patched = self.pending_new_content
+                    else:
+                        self.toast(f"Cannot apply diff: {exc}")
+                        return
+            elif self.pending_new_content is not None:
+                patched = self.pending_new_content
+            else:
+                self.toast("No diff to apply")
+                return
+
+            self.buffer.begin_user_action()
+            try:
+                self.buffer.set_text(patched)
+            finally:
+                self.buffer.end_user_action()
+            self.apply_diff_btn.set_sensitive(False)
+            self.pending_diff = ""
+            self.pending_new_content = None
+            self.toast("Diff applied")
+
+        def insert_completion(self) -> None:
+            if not self.pending_completion:
+                return
+            self.buffer.begin_user_action()
+            try:
+                self.buffer.insert_at_cursor(self.pending_completion)
+            finally:
+                self.buffer.end_user_action()
+            self.insert_btn.set_sensitive(False)
+            self.pending_completion = ""
+            self.toast("Completion inserted")
+
+
+    class KoraCodeApp(Adw.Application):
+        """Libadwaita application wrapper for Kora Code."""
+
+        def __init__(self, mcp_socket: str | None = None) -> None:
+            super().__init__(application_id=APP_ID, flags=Gio.ApplicationFlags.HANDLES_COMMAND_LINE)
+            self.mcp_socket = mcp_socket
+            self.win: KoraCodeWindow | None = None
+            self._css_loaded = False
+
+        def _load_css(self) -> None:
+            if self._css_loaded:
+                return
+            display = Gdk.Display.get_default()
+            if not display:
+                return
+            css = Gtk.CssProvider()
+            rules = (
+                ".kora-editor { font-family: monospace; font-size: 11pt; }\n"
+                ".kora-ai-output { font-family: monospace; font-size: 10pt; }\n"
+            )
+            if hasattr(css, "load_from_string"):
+                css.load_from_string(rules)
+            else:
+                css.load_from_data(rules.encode("utf-8"))
+            Gtk.StyleContext.add_provider_for_display(
+                display,
+                css,
+                Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION,
+            )
+            self._css_loaded = True
+
+        def do_activate(self) -> None:
+            if self.win is None:
+                self._load_css()
+                self.win = KoraCodeWindow(self, mcp_socket=self.mcp_socket)
+            self.win.present()
+
+        def do_command_line(self, cl: Any) -> int:
+            self.activate()
+            for raw in cl.get_arguments()[1:]:
+                if raw.startswith("-"):
+                    continue
+                if self.win is not None:
+                    self.win.open_path(Path(raw).expanduser())
+                    break
+            return 0
+
+
+def run_self_check(*, require_gi: bool = False) -> int:
+    """Verify syntax/structure, pure-Python diff logic, MCP discovery, and optional GI load headlessly."""
+    orig = "def add(a, b):\n    return a + b\n"
+    patch = "--- a/sample.py\n+++ b/sample.py\n@@ -1,2 +1,2 @@\n def add(a, b):\n-    return a + b\n+    return int(a) + int(b)\n"
+    patched = apply_unified_diff(orig, patch)
+    assert patched == "def add(a, b):\n    return int(a) + int(b)\n", f"Diff check failed: {patched!r}"
+
+    gi_ok, gi_msg = ensure_gtk_imported()
+    if gi_ok:
+        assert "KoraCodeApp" in globals() and issubclass(KoraCodeApp, Adw.Application)
+        assert "KoraCodeWindow" in globals() and issubclass(KoraCodeWindow, Adw.ApplicationWindow)
+    elif gi is not None or require_gi:
+        print(json.dumps({"ok": False, "error": gi_msg}), file=sys.stderr)
+        return 1
+
+    print(json.dumps({
+        "ok": True,
+        "app": APP_ID,
+        "gi_available": gi_ok,
+        "gi_info": gi_msg,
+        "mcp_binary": find_mcp_binary(),
+        "diff_check": "ok",
+    }))
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Kora Code lightweight GTK4/Libadwaita & Browser editor")
+    parser.add_argument("--check", action="store_true", help="Headless syntax/structure check and exit")
+    parser.add_argument("--require-gi", action="store_true", help="Fail --check if GTK4/Adw bindings are unavailable")
+    parser.add_argument("--browser", action="store_true", help="Launch Kora Code browser IDE via kora-cheetah code")
+    parser.add_argument("--port", type=int, default=8088, help="Port for browser mode (default: 8088)")
+    parser.add_argument("--socket", help="Connect AI sidebar to a kora-code-mcp UNIX socket")
+    parser.add_argument("file", nargs="?", help="Optional file to open")
+    args, unknown = parser.parse_known_args(argv)
+
+    if args.check:
+        return run_self_check(require_gi=args.require_gi)
+
+    if args.browser:
+        cheetah_bin = shutil.which("kora-cheetah") or "/usr/local/bin/kora-cheetah"
+        ws_dir = str(Path(args.file).resolve().parent if args.file else Path.cwd())
+        os.execvp(cheetah_bin, [cheetah_bin, "code", "--port", str(args.port), "--dir", ws_dir])
+
+    ok, detail = ensure_gtk_imported()
+    if not ok:
+        print(f"kora-code requires GTK4 and Libadwaita: {detail}", file=sys.stderr)
+        return 1
+
+    app = KoraCodeApp(mcp_socket=args.socket)
+    gtk_argv = [sys.argv[0]]
+    if args.file:
+        gtk_argv.append(args.file)
+    gtk_argv.extend(unknown)
+    return app.run(gtk_argv)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

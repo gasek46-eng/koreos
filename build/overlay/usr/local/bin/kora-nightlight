@@ -1,3 +1,25 @@
 #!/bin/sh
-if pgrep -x wlsunset >/dev/null; then pkill -x wlsunset; rm -f ~/.config/kora/night; notify-send "Ночной режим" "Выключен"
-else setsid wlsunset -t 4000 -T 6500 -S 07:00 -s 20:00 >/dev/null 2>&1 & touch ~/.config/kora/night; notify-send "Ночной режим" "Включён: тёплый экран с 20:00 до 7:00"; fi
+set -eu
+
+KORA_CFG="$HOME/.config/kora"
+NIGHT_FLAG="$KORA_CFG/night"
+
+notify() {
+  if [ -n "${WAYLAND_DISPLAY:-}${DISPLAY:-}" ] && command -v notify-send >/dev/null 2>&1; then
+    notify-send "$1" "$2" >/dev/null 2>&1 || true
+  fi
+}
+
+mkdir -p "$KORA_CFG"
+
+if pgrep -x wlsunset >/dev/null 2>&1 || [ -e "$NIGHT_FLAG" ]; then
+  pkill -x wlsunset 2>/dev/null || true
+  rm -f "$NIGHT_FLAG"
+  notify "Ночной режим" "Выключен"
+else
+  if [ -n "${WAYLAND_DISPLAY:-}" ] && command -v wlsunset >/dev/null 2>&1; then
+    setsid wlsunset -t 4000 -T 6500 -S 07:00 -s 20:00 </dev/null >/dev/null 2>&1 &
+  fi
+  touch "$NIGHT_FLAG"
+  notify "Ночной режим" "Включён: тёплый экран с 20:00 до 7:00"
+fi

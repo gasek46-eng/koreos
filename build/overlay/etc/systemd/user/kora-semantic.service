@@ -1,0 +1,11 @@
+[Unit]
+Description=Kora Semantic File Indexer
+StopWhenUnneeded=true
+
+[Service]
+Type=oneshot
+Slice=kora-agents.slice
+MemoryMax=350M
+Nice=19
+IOSchedulingClass=idle
+ExecStart=/usr/local/bin/kora-semantic-indexer --index

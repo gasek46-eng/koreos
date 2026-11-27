@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
-"""Kora Settings — Wi-Fi, sound, display, appearance, power, apps, diagnostics (Kora Doctor), about.
-Usage: kora-settings [wifi|sound|display|look|power|apps|doctor|about]   |   kora-settings --report"""
-import os, re, sys, glob, shutil, subprocess, threading
+"""Kora Settings — Wi-Fi, sound, display, appearance, power, apps, RU ecosystem, AI & Privacy, diagnostics (Kora Doctor), about.
+Usage: kora-settings [wifi|sound|display|look|power|apps|ru|ai|snap|usb|doctor|about]   |   kora-settings --report"""
+import os, re, sys, glob, json, shutil, subprocess, threading
 H = os.path.expanduser('~'); K = f'{H}/.config/kora'
-LIVE = 'boot=casper' in open('/proc/cmdline').read()
+try:
+    LIVE = 'boot=casper' in open('/proc/cmdline').read()
+except OSError:
+    LIVE = False
 
 def sh(cmd, t=8):
     try: return subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=t).stdout.strip()
@@ -18,6 +21,17 @@ def root(cmd):
 def term(cmd):
     return subprocess.Popen(['foot', '-T', 'Kora', 'sh', '-c', f'{cmd}; echo; read -p "Готово. Enter — закрыть" x'])
 
+def _svc_status(name):
+    if sh(f'systemctl --user is-active {name}.service 2>/dev/null') == 'active':
+        return True, 'активен (systemd --user)'
+    try:
+        p = subprocess.run(['pgrep', '-u', str(os.getuid()), '-f', f'/usr/local/bin/{name}'], capture_output=True, text=True, timeout=3)
+        if p.returncode == 0 and p.stdout.strip():
+            return True, 'активен (фоновый процесс)'
+    except Exception:
+        pass
+    return False, 'не запущен'
+
 # ---------- Kora Doctor: checks return (status, title, detail, fix_label, fix_cmd) ; status: ok|warn|bad
 def checks():
     r = []
@@ -26,13 +40,18 @@ def checks():
     net = [b for b in pci.split('\n\n') if re.search(r'Network controller|Wireless', b)]
     if not net and 'Network controller' not in pci:
         blocks = re.split(r'\n(?=\S)', pci); net = [b for b in blocks if 'Network controller' in b]
-    wifi_dev = sh("nmcli -t -f DEVICE,TYPE dev | grep ':wifi$' | cut -d: -f1")
+    wifi_line = sh("nmcli -t -f DEVICE,TYPE,STATE dev | grep ':wifi:' | head -n1")
+    wifi_dev = wifi_line.split(':')[0] if wifi_line else ''
+    wifi_state = wifi_line.split(':')[2] if wifi_line.count(':') >= 2 else ''
     if 'Hard blocked: yes' in rf:
         r.append(('bad', 'Wi-Fi выключен кнопкой', 'Нажмите кнопку или клавишу Wi-Fi на корпусе (значок антенны или самолёта).', None, None))
     elif 'Soft blocked: yes' in rf:
-        r.append(('bad', 'Wi-Fi выключен программно', 'Адаптер заблокирован (rfkill).', 'Включить', 'rfkill unblock all'))
+        r.append(('bad', 'Wi-Fi выключен программно', 'Адаптер заблокирован (rfkill).', 'Включить', 'rfkill unblock all; nmcli radio wifi on'))
+    elif wifi_dev and wifi_state in ('unavailable', 'unmanaged'):
+        r.append(('bad', f'Wi-Fi адаптер ({wifi_dev}) недоступен', f'Статус NetworkManager: {wifi_state}. Проверьте службу wpa_supplicant.',
+                  'Запустить службы Wi-Fi', 'rfkill unblock wifi; systemctl unmask wpa_supplicant NetworkManager 2>/dev/null || true; systemctl restart wpa_supplicant NetworkManager; nmcli radio wifi on'))
     elif wifi_dev:
-        r.append(('ok', 'Wi-Fi адаптер работает', f'Устройство {wifi_dev}', None, None))
+        r.append(('ok', 'Wi-Fi адаптер работает', f'Устройство {wifi_dev} ({wifi_state})', None, None))
     else:
         info = ''
         for b in net:
@@ -71,6 +90,58 @@ def checks():
     r.append(('ok' if (err or '0') == '0' else 'warn', 'Системные ошибки', f"{err or 0} ошибок за эту загрузку", None, None))
     bt = sh('systemd-analyze 2>/dev/null | head -1')
     r.append(('ok', 'Время загрузки', bt.replace('Startup finished in ', '') or 'нет данных', None, None))
+    for svc, label in [('kora-agentd', 'ИИ-шина (kora-agentd)'), ('kora-oom-guard', 'Защита памяти (kora-oom-guard)')]:
+        ok, det = _svc_status(svc)
+        r.append(('ok' if ok else 'warn', label, det, None if ok else 'Запустить',
+                  None if ok else f'USERCMD:systemctl --user start {svc}.service 2>/dev/null || setsid /usr/local/bin/{svc} >/dev/null 2>&1 &'))
+    if shutil.which('kora-ru-module'):
+        try:
+            ru_st = json.loads(sh('kora-ru-module status', 10) or '{}')
+        except Exception:
+            ru_st = {}
+        if ru_st.get('enabled'):
+            try:
+                items = json.loads(sh('kora-ru-module doctor-json', 15) or '[]')
+                for it in items:
+                    st = it.get('status', 'warn')
+                    r.append((st if st in ('ok', 'warn', 'bad') else 'warn', it.get('title', 'Экосистема РФ'),
+                              it.get('detail', ''), it.get('fix_label'), it.get('fix_cmd')))
+            except Exception:
+                r.append(('warn', 'Экосистема РФ', 'Не удалось получить диагностику kora-ru-module doctor-json', None, None))
+        else:
+            r.append(('ok', 'Экосистема РФ', 'Модуль РФ отключён (0 МБ RAM). Включите во вкладке «Экосистема РФ» при необходимости.', None, None))
+    if shutil.which('kora-privacy'):
+        try:
+            pr_st = json.loads(sh('kora-privacy status', 8) or '{}')
+        except Exception:
+            pr_st = {}
+        if not pr_st:
+            r.append(('warn', 'Режим приватности', 'Не удалось получить статус kora-privacy', None, None))
+        elif pr_st.get('enabled'):
+            det = f"Включён · микрофон {'выключен' if pr_st.get('mic_muted') else 'не заглушён'}, облачный Tier 2 {'заблокирован' if pr_st.get('cloud_blocked') else 'не заблокирован'}"
+            r.append(('ok' if pr_st.get('cloud_blocked') else 'warn', 'Режим приватности', det, None, None))
+        else:
+            r.append(('ok', 'Режим приватности', 'Выключен · доступны локальные и облачные модели ИИ', None, None))
+    if shutil.which('kora-models'):
+        try:
+            md_st = json.loads(sh('kora-models status', 8) or '{}')
+        except Exception:
+            md_st = {}
+        if not md_st:
+            r.append(('warn', 'ИИ-модели', 'Не удалось получить статус kora-models', None, None))
+        else:
+            inst = md_st.get('installed_count')
+            if inst is None and isinstance(md_st.get('installed'), list):
+                inst = len(md_st['installed'])
+            inst = int(inst or 0)
+            tot = int(md_st.get('total') or md_st.get('catalog_count') or 0)
+            t2 = md_st.get('tier2') if isinstance(md_st.get('tier2'), dict) else {}
+            t2_url = t2.get('url') or md_st.get('tier2_url') or md_st.get('endpoint') or ''
+            t2_txt = f' · Tier 2: {t2_url}' if t2_url else ''
+            if inst > 0 or t2_url:
+                r.append(('ok', 'ИИ-модели', f'Установлено локально: {inst}/{tot or inst}{t2_txt}', None, None))
+            else:
+                r.append(('warn', 'ИИ-модели', f'Локальные модели не установлены (0/{tot or 4}). Установите во вкладке «ИИ и Приватность».', None, None))
     return r
 
 def report():
@@ -112,9 +183,12 @@ class Settings(Adw.Application):
         for name, title, icon, fn in [('wifi', 'Wi-Fi', 'network-wireless-symbolic', self.p_wifi), ('sound', 'Звук', 'audio-volume-high-symbolic', self.p_sound),
                                       ('display', 'Экран', 'video-display-symbolic', self.p_display), ('look', 'Оформление', 'preferences-desktop-appearance-symbolic', self.p_look),
                                       ('power', 'Питание', 'battery-good-symbolic', self.p_power), ('apps', 'Приложения', 'system-software-install-symbolic', self.p_apps),
+                                      ('ru', 'Экосистема РФ', 'security-high-symbolic', self.p_ru),
+                                      ('ai', 'ИИ и Приватность', 'preferences-system-symbolic', self.p_ai),
                                       ('snap', 'Снимки и откат', 'document-open-recent-symbolic', self.p_snap), ('usb', 'Kora на флешке', 'drive-removable-media-symbolic', self.p_usb),
                                       ('doctor', 'Kora Доктор', 'emblem-ok-symbolic', self.p_doctor), ('about', 'О системе', 'help-about-symbolic', self.p_about)]:
             page = Adw.PreferencesPage(); fn(page); self.stack.add_titled(page, name, title); self.pages[name] = icon
+        self.stack.connect('notify::visible-child-name', lambda s, _: self.ru_refresh() if s.get_visible_child_name() == 'ru' else (self.ai_refresh() if s.get_visible_child_name() == 'ai' else None))
         side = Gtk.StackSidebar(stack=self.stack); side.set_size_request(210, -1)
         split = Gtk.Paned(start_child=side, end_child=self.stack, shrink_start_child=False, resize_start_child=False)
         tv = Adw.ToolbarView(); tv.add_top_bar(Adw.HeaderBar()); tv.set_content(split); w.set_content(tv); w.present()
@@ -122,7 +196,7 @@ class Settings(Adw.Application):
     # ---- Wi-Fi
     def p_wifi(self, p):
         g = group('Wi-Fi', 'Нажмите на сеть, чтобы подключиться'); self.wg = g; p.add(g)
-        sw = Gtk.Switch(active=sh('nmcli radio wifi') == 'enabled'); sw.connect('state-set', lambda s, v: (sh(f"nmcli radio wifi {'on' if v else 'off'}"), GLib.timeout_add(1500, self.wifi_fill)) and False)
+        sw = Gtk.Switch(active=sh('nmcli radio wifi') == 'enabled'); sw.connect('state-set', lambda s, v: (sh('rfkill unblock wifi; nmcli radio wifi on' if v else 'nmcli radio wifi off'), GLib.timeout_add(1500, self.wifi_fill)) and False)
         top = group(); top.add(row('Беспроводная сеть', 'Включить или выключить Wi-Fi', sw))
         b = Gtk.Button(label='Обновить список'); b.connect('clicked', lambda *_: self.wifi_fill()); top.add(row('Поиск сетей', None, b)); p.add(top)
         p.remove(g); p.add(g); self.wrows = []; GLib.idle_add(self.wifi_fill)
@@ -240,6 +314,295 @@ class Settings(Adw.Application):
             have = check and shutil.which(check)
             b = Gtk.Button(label='Установлено' if have else 'Установить', sensitive=not have); b.connect('clicked', lambda _b, c=cmd: term(c))
             g.add(row(name, desc, b))
+
+    # ---- RU Ecosystem
+    def p_ru(self, p):
+        g = group('Экосистема РФ', 'Работа с Госуслугами, ФНС, ЕИС, USB-токенами и ЭЦП (0 МБ RAM при выключении)')
+        b_ref = Gtk.Button(label='Обновить'); b_ref.connect('clicked', lambda *_: self.ru_refresh())
+        g.set_header_suffix(b_ref); p.add(g)
+        self._ru_updating = False
+        self.ru_sw = Gtk.Switch()
+        self.ru_sw.connect('state-set', self.ru_toggle)
+        g.add(row('Модуль РФ (Госуслуги, Рутокен, ЭЦП)', 'Активирует PCSC (socket), правила USB-токенов и кнопку в доке', self.ru_sw))
+
+        g_st = group('Состояние компонентов'); p.add(g_st)
+        self.ru_rows = {}
+        for key, title in [('pcsc', 'PCSC / Рутокен'), ('certs', 'Сертификаты Минцифры'),
+                           ('cryptopro', 'КриптоПро CSP'), ('gost', 'Chromium-Gost')]:
+            r = Adw.ActionRow(title=title, subtitle='Проверка…')
+            im = Gtk.Image(icon_name='dialog-information-symbolic')
+            r.add_prefix(im); g_st.add(r); self.ru_rows[key] = (r, im)
+
+        g_act = group('Быстрые действия'); p.add(g_act)
+        b_stack = Gtk.Button(label='Установить стек (Chromium-Gost / ЭЦП)')
+        b_stack.connect('clicked', lambda *_: self._ru_term('kora-ru-module install-stack'))
+        g_act.add(row('Криптографический стек', 'Установка Chromium-Gost, сертификатов, IFCPlugin и КриптоПро CSP', b_stack))
+
+        b_certs = Gtk.Button(label='Синхронизировать сертификаты Минцифры')
+        b_certs.connect('clicked', lambda *_: self._ru_term('/usr/share/kora/ru-module/ru-certs-sync.sh'))
+        g_act.add(row('Корневые сертификаты ГУЦ / НУЦ', 'Обновить системное хранилище и NSS-базы браузеров', b_certs))
+
+        b_open = Gtk.Button(label='Открыть Госуслуги'); b_open.add_css_class('suggested-action')
+        b_open.connect('clicked', lambda *_: (subprocess.Popen(['kora-gosuslugi']), GLib.timeout_add(1500, self.ru_refresh)))
+        g_act.add(row('Портал государственных услуг', 'Открыть lk.gosuslugi.ru в защищённом браузере', b_open))
+        GLib.idle_add(self.ru_refresh)
+
+    def _ru_term(self, cmd):
+        proc = term(cmd)
+        def wait_done():
+            proc.wait(); GLib.idle_add(self.ru_refresh)
+        threading.Thread(target=wait_done, daemon=True).start()
+
+    def ru_refresh(self):
+        def work():
+            try: st = json.loads(sh('kora-ru-module status', 10) or '{}')
+            except Exception: st = {}
+            GLib.idle_add(self.ru_apply, st)
+        threading.Thread(target=work, daemon=True).start()
+        return False
+
+    def _ru_set_row(self, key, ok, sub, warn=False):
+        r, im = self.ru_rows[key]
+        r.set_subtitle(sub)
+        for cls in ('success', 'warning', 'error'): im.remove_css_class(cls)
+        if ok:
+            im.set_from_icon_name('emblem-ok-symbolic'); im.add_css_class('success')
+        elif warn:
+            im.set_from_icon_name('dialog-warning-symbolic'); im.add_css_class('warning')
+        else:
+            im.set_from_icon_name('dialog-information-symbolic')
+
+    def ru_apply(self, st):
+        enabled = bool(st.get('enabled', False))
+        self._ru_updating = True
+        try:
+            self.ru_sw.set_active(enabled); self.ru_sw.set_state(enabled)
+            self.ru_sw.set_sensitive(True)
+        finally:
+            self._ru_updating = False
+        if not st:
+            for k in self.ru_rows: self._ru_set_row(k, False, 'Не удалось получить статус kora-ru-module', warn=True)
+            return False
+        pcscd = bool(st.get('pcscd')); token = st.get('token')
+        pcsc_txt = f"{'Служба PCSC активна' if pcscd else 'PCSC отключён (0 МБ RAM)'} · {f'токен: {token}' if token else 'USB-токен не подключён'}"
+        self._ru_set_row('pcsc', pcscd or bool(token), pcsc_txt, warn=enabled and not pcscd)
+        self._ru_set_row('certs', bool(st.get('certs')), 'Установлены (ГУЦ / НУЦ Минцифры)' if st.get('certs') else 'Не установлены', warn=enabled and not st.get('certs'))
+        self._ru_set_row('cryptopro', bool(st.get('cryptopro')), 'Установлен' if st.get('cryptopro') else 'Не установлен', warn=enabled and not st.get('cryptopro'))
+        self._ru_set_row('gost', bool(st.get('chromium_gost')), 'Установлен' if st.get('chromium_gost') else 'Не установлен', warn=enabled and not st.get('chromium_gost'))
+        return False
+
+    def ru_toggle(self, sw, state):
+        if self._ru_updating: return False
+        sw.set_sensitive(False)
+        action = 'enable' if state else 'disable'
+        def work():
+            p = subprocess.run(['kora-ru-module', action], capture_output=True, text=True, timeout=60)
+            try: st = json.loads(sh('kora-ru-module status', 10) or '{}')
+            except Exception: st = {}
+            def finish():
+                if p.returncode != 0:
+                    self.toast(f"Ошибка переключения модуля РФ: {(p.stderr or p.stdout).strip() or p.returncode}")
+                self.ru_apply(st)
+                return False
+            GLib.idle_add(finish)
+        threading.Thread(target=work, daemon=True).start()
+        return True
+
+    # ---- AI & Privacy
+    def p_ai(self, p):
+        g_priv = group('ИИ и Приватность', 'Режим приватности мгновенно отключает микрофон, очищает кэш и блокирует облачные запросы Tier 2')
+        b_ref = Gtk.Button(label='Обновить'); b_ref.connect('clicked', lambda *_: self.ai_refresh())
+        g_priv.set_header_suffix(b_ref); p.add(g_priv)
+        self._ai_updating = False
+        self._t2_loaded = False
+        self.priv_sw = Gtk.Switch()
+        self.priv_sw.connect('state-set', self.priv_toggle)
+        self.priv_row = row('Режим приватности (Вкл / Выкл)', 'Проверка статуса…', self.priv_sw)
+        g_priv.add(self.priv_row)
+
+        self.ai_models_group = group('Локальные модели (Tier 1)', 'Квантованные модели на устройстве для полностью офлайн-работы')
+        p.add(self.ai_models_group)
+        self.ai_model_rows = []
+        r0 = Adw.ActionRow(title='Загрузка каталога моделей…')
+        self.ai_models_group.add(r0); self.ai_model_rows.append(r0)
+
+        g_t2 = group('Облачный Tier 2 (опционально)', 'OpenAI-совместимый API для сложных запросов (блокируется в режиме приватности)')
+        p.add(g_t2)
+        self.t2_url = Gtk.Entry(placeholder_text='https://api.openai.com/v1'); self.t2_url.set_size_request(260, -1)
+        self.t2_model = Gtk.Entry(placeholder_text='gpt-4o-mini'); self.t2_model.set_size_request(260, -1)
+        self.t2_key = Gtk.PasswordEntry(show_peek_icon=True); self.t2_key.set_size_request(260, -1)
+        g_t2.add(row('Endpoint URL', 'Базовый адрес /v1', self.t2_url))
+        g_t2.add(row('Модель Tier 2', 'Имя модели на сервере', self.t2_model))
+        g_t2.add(row('API-ключ', 'Опционально для внешних сервисов', self.t2_key))
+        b_save = Gtk.Button(label='Сохранить'); b_save.add_css_class('suggested-action')
+        b_save.connect('clicked', self.t2_save)
+        g_t2.add(row('Настройки Tier 2', 'Применить параметры kora-models config', b_save))
+
+        g_vc = group('Голос и Kora Code', 'Параметры голосовой диктовки и встроенный редактор кода')
+        p.add(g_vc)
+        self.voice_langs = ['auto', 'ru', 'en']
+        self.voice_dd = Gtk.DropDown.new_from_strings(['Автоопределение (auto)', 'Русский (ru)', 'English (en)'])
+        self.voice_dd.connect('notify::selected', self.voice_lang_changed)
+        g_vc.add(row('Язык диктовки (kora-voice)', 'Применяется при нажатии Super+V', self.voice_dd))
+
+        b_code = Gtk.Button(label='Открыть Kora Code'); b_code.add_css_class('suggested-action')
+        b_code.connect('clicked', self._launch_kora_code)
+        g_vc.add(row('Редактор Kora Code', 'Лёгкий редактор с ИИ-ассистентом и локальным MCP', b_code))
+        GLib.idle_add(self.ai_refresh)
+
+    def _launch_kora_code(self, *_):
+        try:
+            subprocess.Popen(['kora-code'])
+        except OSError as exc:
+            self.toast(f'Не удалось запустить kora-code: {exc}')
+
+    def _run_json(self, cmd, default):
+        try:
+            out = sh(cmd, 10)
+            return json.loads(out) if out else default
+        except Exception:
+            return default
+
+    def ai_refresh(self):
+        def work():
+            priv = self._run_json('kora-privacy status', {})
+            models = self._run_json('kora-models list', [])
+            mstat = self._run_json('kora-models status', {})
+            voice = self._run_json('kora-voice --status', {})
+            GLib.idle_add(self.ai_apply, priv, models, mstat, voice)
+        threading.Thread(target=work, daemon=True).start()
+        return False
+
+    def _priv_apply(self, st):
+        enabled = bool(st.get('enabled', False))
+        self._ai_updating = True
+        try:
+            self.priv_sw.set_active(enabled); self.priv_sw.set_state(enabled)
+            self.priv_sw.set_sensitive(True)
+        finally:
+            self._ai_updating = False
+        if not st:
+            self.priv_row.set_subtitle('Не удалось получить статус kora-privacy')
+        elif enabled:
+            mic = 'микрофон выключен' if st.get('mic_muted') else 'микрофон не заглушён'
+            cld = 'Tier 2 заблокирован' if st.get('cloud_blocked') else 'Tier 2 открыт'
+            cch = 'кэш очищен' if st.get('cache_clean') else 'кэш не очищен'
+            self.priv_row.set_subtitle(f'Включён · {mic} · {cld} · {cch}')
+        else:
+            self.priv_row.set_subtitle('Выключен · доступны локальный Tier 1 и облачный Tier 2')
+
+    def ai_apply(self, priv, models, mstat, voice):
+        self._priv_apply(priv)
+        for r in self.ai_model_rows:
+            self.ai_models_group.remove(r)
+        self.ai_model_rows = []
+        if not isinstance(models, list) or not models:
+            r = Adw.ActionRow(title='Каталог моделей недоступен', subtitle='Проверьте установку kora-models и /usr/share/kora/models/catalog.json')
+            self.ai_models_group.add(r); self.ai_model_rows.append(r)
+        else:
+            for m in models:
+                mid = str(m.get('id', ''))
+                title = str(m.get('name') or mid)
+                kind = str(m.get('kind', 'slm'))
+                size_mb = m.get('size_mb', '?')
+                inst = bool(m.get('installed'))
+                sub = f"{kind} · {size_mb} МБ · {'Установлена' if inst else 'Не установлена'}"
+                b = Gtk.Button(label='Удалить' if inst else 'Установить')
+                b.add_css_class('destructive-action' if inst else 'suggested-action')
+                b.connect('clicked', lambda btn, model_id=mid, act=('remove' if inst else 'install'): self._model_action(model_id, act, btn))
+                r = row(title, sub, b)
+                self.ai_models_group.add(r); self.ai_model_rows.append(r)
+
+        if isinstance(mstat, dict) and not self._t2_loaded:
+            t2_url = mstat.get('tier2_url') or mstat.get('endpoint') or ''
+            t2_model = mstat.get('tier2_model') or mstat.get('model') or ''
+            if isinstance(mstat.get('tier2'), dict):
+                t2_url = t2_url or mstat['tier2'].get('url') or ''
+                t2_model = t2_model or mstat['tier2'].get('model') or ''
+                if mstat['tier2'].get('key_set'):
+                    self.t2_key.set_property('placeholder-text', '•••••••• (ключ задан)')
+            if t2_url:
+                self.t2_url.set_text(str(t2_url))
+            if t2_model:
+                self.t2_model.set_text(str(t2_model))
+            self._t2_loaded = True
+
+        if isinstance(voice, dict):
+            lang = voice.get('lang') or 'auto'
+            if lang in self.voice_langs:
+                self._ai_updating = True
+                try:
+                    self.voice_dd.set_selected(self.voice_langs.index(lang))
+                finally:
+                    self._ai_updating = False
+        return False
+
+    def priv_toggle(self, sw, state):
+        if self._ai_updating:
+            return False
+        sw.set_sensitive(False)
+        action = 'enable' if state else 'disable'
+        def work():
+            p = subprocess.run(['kora-privacy', action], capture_output=True, text=True, timeout=15)
+            st = self._run_json('kora-privacy status', {})
+            def finish():
+                if p.returncode != 0:
+                    self.toast(f"Ошибка kora-privacy: {(p.stderr or p.stdout).strip() or p.returncode}")
+                self._priv_apply(st)
+                return False
+            GLib.idle_add(finish)
+        threading.Thread(target=work, daemon=True).start()
+        return True
+
+    def _model_action(self, model_id, action, btn):
+        btn.set_sensitive(False)
+        btn.set_label('Удаление…' if action == 'remove' else 'Установка…')
+        def work():
+            p = subprocess.run(['kora-models', action, model_id], capture_output=True, text=True, timeout=600)
+            def finish():
+                if p.returncode == 0:
+                    self.toast(f"Модель {model_id}: {'удалена' if action == 'remove' else 'установлена'}")
+                else:
+                    self.toast(f"Ошибка {action} {model_id}: {(p.stderr or p.stdout).strip() or p.returncode}")
+                self.ai_refresh()
+                return False
+            GLib.idle_add(finish)
+        threading.Thread(target=work, daemon=True).start()
+
+    def t2_save(self, btn):
+        url = self.t2_url.get_text().strip()
+        model = self.t2_model.get_text().strip()
+        key = self.t2_key.get_text().strip()
+        cmd = ['kora-models', 'config', '--tier2-url', url, '--tier2-model', model]
+        if key:
+            cmd += ['--tier2-key', key]
+        btn.set_sensitive(False)
+        def work():
+            p = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
+            def finish():
+                btn.set_sensitive(True)
+                if p.returncode == 0:
+                    self.toast('Настройки Tier 2 сохранены')
+                else:
+                    self.toast(f"Ошибка сохранения Tier 2: {(p.stderr or p.stdout).strip() or p.returncode}")
+                return False
+            GLib.idle_add(finish)
+        threading.Thread(target=work, daemon=True).start()
+
+    def voice_lang_changed(self, dd, _):
+        if self._ai_updating:
+            return
+        lang = self.voice_langs[dd.get_selected()]
+        def work():
+            p = subprocess.run(['kora-voice', '--set-lang', lang], capture_output=True, text=True, timeout=10)
+            def finish():
+                if p.returncode == 0:
+                    self.toast(f'Язык диктовки: {lang}')
+                else:
+                    self.toast(f"Ошибка выбора языка: {(p.stderr or p.stdout).strip() or p.returncode}")
+                return False
+            GLib.idle_add(finish)
+        threading.Thread(target=work, daemon=True).start()
 
     # ---- Snapshots
     def p_snap(self, p):

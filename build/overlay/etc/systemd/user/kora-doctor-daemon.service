@@ -1,0 +1,13 @@
+[Unit]
+Description=Kora Doctor Proactive Event Daemon
+After=graphical-session.target
+
+[Service]
+Type=simple
+Slice=kora-agents.slice
+ExecStart=/usr/local/bin/kora-doctor-daemon
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=default.target

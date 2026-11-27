@@ -1,0 +1,4 @@
+# Kora OS zram compressed swap configuration
+ALGO=zstd
+PERCENT=150
+PRIORITY=100

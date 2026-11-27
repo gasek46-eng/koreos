@@ -1,8 +1,33 @@
 name: Build Kora OS ISO
 on:
   push:
-    tags: ['v*']          # git tag v0.4 && git push --tags  -> builds and publishes a release
+    tags: ['v*']          # git tag v0.5.0 && git push --tags  -> builds and publishes a release
   workflow_dispatch:      # manual run from the Actions tab -> ISO as a downloadable artifact
+    inputs:
+      suite:
+        description: Ubuntu base suite (noble = 24.04 LTS / 6.8 LTS, resolute = 26.04 LTS / 7.0)
+        required: false
+        default: noble
+        type: choice
+        options:
+          - noble
+          - resolute
+      kernel:
+        description: Kernel line (6.8 LTS for CryptoPro DKMS, or 7.0 HWE)
+        required: false
+        default: '6.8'
+        type: choice
+        options:
+          - '6.8'
+          - '7.0'
+      arch:
+        description: Target architecture (amd64 or arm64)
+        required: false
+        default: amd64
+        type: choice
+        options:
+          - amd64
+          - arm64
 permissions:
   contents: write
 jobs:
@@ -11,19 +36,39 @@ jobs:
     timeout-minutes: 180
     steps:
       - uses: actions/checkout@v4
+      - name: Validate scripts and configs
+        run: |
+          bash -n build/kora-build.sh build/mkiso.sh install.sh
+          if [ -f tests/verify_all.py ]; then python3 tests/verify_all.py; fi
       - name: Free disk space
         run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache && df -h / /mnt
       - name: Install build tools
-        run: sudo apt-get update && sudo apt-get install -y debootstrap squashfs-tools xorriso grub-pc-bin grub-efi-amd64-bin mtools dosfstools python3-pil qemu-system-x86 ovmf socat
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y debootstrap squashfs-tools xorriso grub-pc-bin grub-efi-amd64-bin mtools dosfstools python3-pil qemu-system-x86 ovmf socat
+          if [ "${{ inputs.arch || 'amd64' }}" = "arm64" ]; then
+            sudo apt-get install -y qemu-user-static
+            if apt-cache show grub-efi-arm64-bin >/dev/null 2>&1; then
+              sudo apt-get install -y grub-efi-arm64-bin
+            fi
+          fi
       - name: Build
         run: |
           V=${GITHUB_REF_NAME#v}; [ "$GITHUB_REF_TYPE" = tag ] || V=dev-${GITHUB_SHA::7}
-          sudo mkdir -p /mnt/out && sudo KORA_VERSION=$V WORK=/mnt/kora bash build/kora-build.sh /mnt/out/kora-os-$V.iso
+          SUITE=${{ inputs.suite || 'noble' }}
+          KERNEL=${{ inputs.kernel || '6.8' }}
+          ARCH=${{ inputs.arch || 'amd64' }}
+          sudo mkdir -p /mnt/out
+          sudo KORA_VERSION=$V KORA_SUITE=$SUITE KORA_KERNEL=$KERNEL KORA_ARCH=$ARCH WORK=/mnt/kora bash build/kora-build.sh /mnt/out/kora-os-$V-$ARCH.iso
           ls -lh /mnt/out
       - name: Boot test (QEMU, UEFI, USB)
-        run: bash build/tools/boot-test.sh $(ls /mnt/out/*.iso)
+        if: (inputs.arch || 'amd64') == 'amd64'
+        run: |
+          for iso in /mnt/out/*.iso; do
+            bash build/tools/boot-test.sh "$iso"
+          done
       - name: Boot screenshot
-        if: always()
+        if: always() && (inputs.arch || 'amd64') == 'amd64'
         uses: actions/upload-artifact@v4
         with: {name: boot-screen, path: "*.ppm", if-no-files-found: ignore}
       - name: Publish release
@@ -36,6 +81,6 @@ jobs:
         if: github.ref_type != 'tag'
         uses: actions/upload-artifact@v4
         with:
-          name: kora-os-iso
+          name: kora-os-${{ inputs.arch || 'amd64' }}-iso
           path: /mnt/out/*
           retention-days: 7

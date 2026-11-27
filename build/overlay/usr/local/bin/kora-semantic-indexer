@@ -1,0 +1,535 @@
+#!/usr/bin/env python3
+"""Kora Semantic Indexer — local file & text indexer (ONNX/sqlite-vec + FTS5 fallback).
+
+Usage:
+  kora-semantic-indexer --index [--force]
+  kora-semantic-indexer --query <text> [--limit N]
+  kora-semantic-indexer --status
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import sqlite3
+import sys
+import time
+from pathlib import Path
+
+MAX_FILE_BYTES = 512 * 1024
+DEFAULT_LIMIT = 10
+
+SKIP_DIRS = {
+    ".git",
+    ".hg",
+    ".svn",
+    "node_modules",
+    "__pycache__",
+    ".venv",
+    "venv",
+    ".cache",
+}
+
+BINARY_EXTS = {
+    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".ico", ".tiff", ".svgz",
+    ".pdf", ".zip", ".tar", ".gz", ".bz2", ".xz", ".7z", ".rar", ".zst",
+    ".iso", ".img", ".bin", ".exe", ".dll", ".so", ".dylib", ".o", ".a",
+    ".pyc", ".pyo", ".class", ".jar", ".gguf", ".onnx", ".pt", ".pth",
+    ".safetensors", ".db", ".sqlite", ".sqlite3", ".mp3", ".wav", ".ogg",
+    ".flac", ".aac", ".mp4", ".mkv", ".avi", ".mov", ".webm", ".ttf",
+    ".otf", ".woff", ".woff2", ".doc", ".docx", ".xls", ".xlsx", ".ppt",
+    ".pptx", ".odt", ".ods", ".odp", ".deb", ".rpm", ".appimage",
+}
+
+
+def get_db_path() -> Path:
+    override = os.environ.get("KORA_SEMANTIC_DB")
+    if override:
+        return Path(override).expanduser()
+    data_home = os.environ.get("XDG_DATA_HOME") or str(Path.home() / ".local" / "share")
+    return Path(data_home) / "kora" / "semantic.db"
+
+
+def get_index_roots() -> list[Path]:
+    override = os.environ.get("KORA_INDEX_DIRS")
+    if override:
+        raw = [Path(p).expanduser() for p in override.split(os.pathsep) if p.strip()]
+    else:
+        home = Path.home()
+        raw = [
+            home / "Documents",
+            home / "Downloads",
+            home / "Документы",
+            home / "Загрузки",
+        ]
+    roots: list[Path] = []
+    seen_real: set[str] = set()
+    for candidate in raw:
+        try:
+            real = os.path.realpath(candidate)
+        except OSError:
+            continue
+        if real in seen_real:
+            continue
+        if override or candidate.name in ("Documents", "Downloads") or candidate.is_dir():
+            seen_real.add(real)
+            roots.append(candidate)
+    return roots
+
+
+def is_on_ac_power() -> bool:
+    """Return True if AC power is connected or no battery/power_supply sysfs exists."""
+    ps_dir = Path(os.environ.get("KORA_POWER_SUPPLY_DIR", "/sys/class/power_supply"))
+    if not ps_dir.is_dir():
+        return True
+
+    online_files = list(ps_dir.glob("*/online"))
+    if online_files:
+        for path in online_files:
+            try:
+                if path.read_text(encoding="utf-8", errors="ignore").strip() == "1":
+                    return True
+            except OSError:
+                continue
+        return False
+
+    status_files = list(ps_dir.glob("*/status"))
+    for path in status_files:
+        try:
+            if path.read_text(encoding="utf-8", errors="ignore").strip().lower() == "discharging":
+                return False
+        except OSError:
+            continue
+    return True
+
+
+def detect_vector_backend() -> tuple[bool, dict]:
+    """Check if ONNX bge-micro-v2 + sqlite-vec are installed and usable."""
+    if not hasattr(sqlite3.Connection, "enable_load_extension"):
+        return False, {}
+    try:
+        import numpy as np  # type: ignore
+        import onnxruntime as ort  # type: ignore
+        import sqlite_vec  # type: ignore
+        from tokenizers import Tokenizer  # type: ignore
+    except Exception:
+        return False, {}
+
+    model_candidates = []
+    env_model = os.environ.get("KORA_EMBED_MODEL")
+    if env_model:
+        model_candidates.append(Path(env_model).expanduser())
+    model_candidates.extend([
+        Path("/usr/share/kora/models/bge-micro-v2.onnx"),
+        Path("/usr/share/kora/models/bge-micro-v2/model.onnx"),
+        Path.home() / ".local/share/kora/models/bge-micro-v2.onnx",
+        Path.home() / ".local/share/kora/models/bge-micro-v2/model.onnx",
+    ])
+    for model_path in model_candidates:
+        tok_path = model_path.parent / "tokenizer.json"
+        if model_path.is_file() and tok_path.is_file():
+            return True, {
+                "np": np,
+                "ort": ort,
+                "sqlite_vec": sqlite_vec,
+                "Tokenizer": Tokenizer,
+                "model_path": model_path,
+                "tokenizer_path": tok_path,
+            }
+    return False, {}
+
+
+class Embedder:
+    """Lazy ONNX embedder for bge-micro-v2 (384-dim)."""
+
+    def __init__(self, deps: dict) -> None:
+        self.np = deps["np"]
+        self.tokenizer = deps["Tokenizer"].from_file(str(deps["tokenizer_path"]))
+        self.tokenizer.enable_truncation(max_length=512)
+        self.tokenizer.enable_padding(length=512)
+        opts = deps["ort"].SessionOptions()
+        opts.intra_op_num_threads = 2
+        self.session = deps["ort"].InferenceSession(
+            str(deps["model_path"]),
+            sess_options=opts,
+            providers=["CPUExecutionProvider"],
+        )
+        self.input_names = {inp.name for inp in self.session.get_inputs()}
+
+    def encode(self, text: str) -> bytes:
+        enc = self.tokenizer.encode(text)
+        ids = self.np.array([enc.ids], dtype=self.np.int64)
+        mask = self.np.array([enc.attention_mask], dtype=self.np.int64)
+        feed = {"input_ids": ids, "attention_mask": mask}
+        if "token_type_ids" in self.input_names:
+            feed["token_type_ids"] = self.np.zeros_like(ids)
+        out = self.session.run(None, feed)[0]
+        mask_exp = mask[:, :, None].astype(self.np.float32)
+        pooled = (out * mask_exp).sum(axis=1) / self.np.clip(mask_exp.sum(axis=1), 1e-9, None)
+        vec = pooled[0].astype(self.np.float32)
+        norm = float(self.np.linalg.norm(vec))
+        if norm > 0:
+            vec = vec / norm
+        return vec.tobytes()
+
+
+def open_db(db_path: Path, vec_deps: dict | None = None) -> tuple[sqlite3.Connection, bool]:
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(db_path), timeout=10.0)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA synchronous=NORMAL")
+
+    vec_loaded = False
+    if vec_deps:
+        try:
+            conn.enable_load_extension(True)
+            vec_deps["sqlite_vec"].load(conn)
+            conn.enable_load_extension(False)
+            vec_loaded = True
+        except Exception:
+            vec_loaded = False
+
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS meta (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS files (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            path TEXT UNIQUE NOT NULL,
+            name TEXT NOT NULL,
+            ext TEXT NOT NULL,
+            size INTEGER NOT NULL,
+            mtime_ns INTEGER NOT NULL,
+            snippet_src TEXT NOT NULL
+        );
+        CREATE VIRTUAL TABLE IF NOT EXISTS files_fts USING fts5(
+            path,
+            name,
+            content,
+            tokenize='unicode61'
+        );
+        """
+    )
+    if vec_loaded:
+        conn.execute(
+            "CREATE VIRTUAL TABLE IF NOT EXISTS vec_files USING vec0("
+            "file_id INTEGER PRIMARY KEY, embedding FLOAT[384])"
+        )
+    return conn, vec_loaded
+
+
+def extract_text(path: Path, size: int, ext: str) -> str:
+    if size == 0 or size > MAX_FILE_BYTES or ext in BINARY_EXTS:
+        return ""
+    try:
+        with path.open("rb") as fh:
+            raw = fh.read(MAX_FILE_BYTES + 1)
+    except OSError:
+        return ""
+    if len(raw) > MAX_FILE_BYTES or b"\x00" in raw:
+        return ""
+    for encoding in ("utf-8", "cp1251"):
+        try:
+            text = raw.decode(encoding)
+            return re.sub(r"\s+", " ", text).strip()
+        except UnicodeDecodeError:
+            continue
+    text = raw.decode("utf-8", errors="replace")
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def format_size(num: int) -> str:
+    if num < 1024:
+        return f"{num} B"
+    if num < 1024 * 1024:
+        return f"{num / 1024:.1f} KB"
+    return f"{num / (1024 * 1024):.1f} MB"
+
+
+def iter_files(roots: list[Path]):
+    visited_dirs: set[tuple[int, int]] = set()
+    for root in roots:
+        if not root.is_dir():
+            continue
+        for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+            try:
+                st = os.stat(dirpath)
+                key = (st.st_dev, st.st_ino)
+            except OSError:
+                dirnames[:] = []
+                continue
+            if key in visited_dirs:
+                dirnames[:] = []
+                continue
+            visited_dirs.add(key)
+            dirnames[:] = [
+                d for d in dirnames
+                if not d.startswith(".") and d not in SKIP_DIRS
+            ]
+            for fname in filenames:
+                if fname.startswith("."):
+                    continue
+                fpath = Path(dirpath) / fname
+                if fpath.is_symlink():
+                    continue
+                yield fpath
+
+
+def cmd_index(force: bool) -> int:
+    ac_power = is_on_ac_power()
+    if not force and not ac_power:
+        print(json.dumps({
+            "ok": True,
+            "skipped": True,
+            "reason": "on_battery",
+            "ac_power": False,
+        }))
+        return 0
+
+    vec_ok, vec_deps = detect_vector_backend()
+    db_path = get_db_path()
+    conn, vec_loaded = open_db(db_path, vec_deps if vec_ok else None)
+    embedder = Embedder(vec_deps) if vec_loaded else None
+    backend = "onnx+sqlite-vec" if embedder else "fts5"
+
+    existing = {
+        row["path"]: (row["id"], row["size"], row["mtime_ns"])
+        for row in conn.execute("SELECT id, path, size, mtime_ns FROM files")
+    }
+    seen_paths: set[str] = set()
+    added = 0
+    updated = 0
+    roots = get_index_roots()
+
+    for fpath in iter_files(roots):
+        try:
+            st = fpath.stat()
+        except OSError:
+            continue
+        path_str = str(fpath)
+        seen_paths.add(path_str)
+        size = st.st_size
+        mtime_ns = st.st_mtime_ns
+        prev = existing.get(path_str)
+        if prev and prev[1] == size and prev[2] == mtime_ns:
+            continue
+
+        name = fpath.name
+        ext = fpath.suffix.lower()
+        content = extract_text(fpath, size, ext)
+        meta_desc = f"{name} ({format_size(size)})"
+        snippet_src = (content[:400] if content else meta_desc)
+
+        if prev:
+            file_id = prev[0]
+            conn.execute(
+                "UPDATE files SET name=?, ext=?, size=?, mtime_ns=?, snippet_src=? WHERE id=?",
+                (name, ext, size, mtime_ns, snippet_src, file_id),
+            )
+            conn.execute("DELETE FROM files_fts WHERE rowid=?", (file_id,))
+            conn.execute(
+                "INSERT INTO files_fts(rowid, path, name, content) VALUES (?, ?, ?, ?)",
+                (file_id, path_str, name, content or meta_desc),
+            )
+            updated += 1
+        else:
+            cur = conn.execute(
+                "INSERT INTO files(path, name, ext, size, mtime_ns, snippet_src) VALUES (?, ?, ?, ?, ?, ?)",
+                (path_str, name, ext, size, mtime_ns, snippet_src),
+            )
+            file_id = cur.lastrowid
+            conn.execute(
+                "INSERT INTO files_fts(rowid, path, name, content) VALUES (?, ?, ?, ?)",
+                (file_id, path_str, name, content or meta_desc),
+            )
+            added += 1
+
+        if embedder and file_id is not None:
+            blob = embedder.encode(f"{name}\n{content[:4000]}")
+            conn.execute("DELETE FROM vec_files WHERE file_id=?", (file_id,))
+            conn.execute(
+                "INSERT INTO vec_files(file_id, embedding) VALUES (?, ?)",
+                (file_id, blob),
+            )
+
+    removed = 0
+    for old_path, (old_id, _, _) in existing.items():
+        if old_path not in seen_paths:
+            conn.execute("DELETE FROM files WHERE id=?", (old_id,))
+            conn.execute("DELETE FROM files_fts WHERE rowid=?", (old_id,))
+            if vec_loaded:
+                conn.execute("DELETE FROM vec_files WHERE file_id=?", (old_id,))
+            removed += 1
+
+    now_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    total_files = conn.execute("SELECT COUNT(*) FROM files").fetchone()[0]
+    conn.executemany(
+        "INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)",
+        [
+            ("backend", backend),
+            ("last_indexed", now_iso),
+            ("indexed_count", str(total_files)),
+        ],
+    )
+    conn.commit()
+    conn.close()
+
+    print(json.dumps({
+        "ok": True,
+        "skipped": False,
+        "backend": backend,
+        "added": added,
+        "updated": updated,
+        "removed": removed,
+        "total_files": total_files,
+        "ac_power": ac_power,
+    }))
+    return 0
+
+
+def fts_score(bm25_rank: float) -> float:
+    mag = max(0.001, -float(bm25_rank))
+    return round(1.0 - 1.0 / (1.0 + mag), 4)
+
+
+def run_fts_query(conn: sqlite3.Connection, tokens: list[str], limit: int) -> dict[str, dict]:
+    results: dict[str, dict] = {}
+    if not tokens:
+        return results
+
+    queries = [" AND ".join(f'"{t}"*' for t in tokens)]
+    if len(tokens) > 1:
+        queries.append(" OR ".join(f'"{t}"*' for t in tokens))
+
+    sql = (
+        "SELECT f.path, f.name, f.snippet_src, "
+        "snippet(files_fts, 2, '', '', '...', 18) AS snip, "
+        "bm25(files_fts, 2.0, 5.0, 1.0) AS rank "
+        "FROM files_fts JOIN files f ON f.id = files_fts.rowid "
+        "WHERE files_fts MATCH ? ORDER BY rank ASC LIMIT ?"
+    )
+    for match_expr in queries:
+        try:
+            rows = conn.execute(sql, (match_expr, limit)).fetchall()
+        except sqlite3.OperationalError:
+            continue
+        for row in rows:
+            path = row["path"]
+            if path in results:
+                continue
+            snip = (row["snip"] or "").strip() or row["snippet_src"][:180] or row["name"]
+            results[path] = {
+                "path": path,
+                "snippet": snip,
+                "score": fts_score(row["rank"]),
+            }
+        if len(results) >= limit:
+            break
+    return results
+
+
+def cmd_query(query_text: str, limit: int) -> int:
+    db_path = get_db_path()
+    tokens = re.findall(r"\w+", query_text, re.UNICODE)
+    if not db_path.is_file() or not tokens:
+        print("[]")
+        return 0
+
+    vec_ok, vec_deps = detect_vector_backend()
+    conn, vec_loaded = open_db(db_path, vec_deps if vec_ok else None)
+    merged = run_fts_query(conn, tokens, limit)
+
+    if vec_loaded:
+        try:
+            has_vec_rows = conn.execute("SELECT COUNT(*) FROM vec_files").fetchone()[0] > 0
+        except sqlite3.OperationalError:
+            has_vec_rows = False
+        if has_vec_rows:
+            embedder = Embedder(vec_deps)
+            qblob = embedder.encode(query_text)
+            rows = conn.execute(
+                "SELECT f.path, f.name, f.snippet_src, v.distance "
+                "FROM vec_files v JOIN files f ON f.id = v.file_id "
+                "WHERE v.embedding MATCH ? AND k = ?",
+                (qblob, limit),
+            ).fetchall()
+            for row in rows:
+                path = row["path"]
+                vscore = round(1.0 / (1.0 + max(0.0, float(row["distance"]))), 4)
+                if path in merged:
+                    merged[path]["score"] = round(max(merged[path]["score"], vscore), 4)
+                else:
+                    merged[path] = {
+                        "path": path,
+                        "snippet": row["snippet_src"][:180] or row["name"],
+                        "score": vscore,
+                    }
+
+    conn.close()
+    ranked = sorted(merged.values(), key=lambda r: r["score"], reverse=True)[:limit]
+    print(json.dumps(ranked, ensure_ascii=False))
+    return 0
+
+
+def cmd_status() -> int:
+    db_path = get_db_path()
+    vec_ok, _ = detect_vector_backend()
+    stats = {
+        "backend": "onnx+sqlite-vec" if vec_ok else "fts5",
+        "vector_available": vec_ok,
+        "db_path": str(db_path),
+        "db_exists": db_path.is_file(),
+        "indexed_files": 0,
+        "total_bytes": 0,
+        "last_indexed": None,
+        "ac_power": is_on_ac_power(),
+        "roots": [str(p) for p in get_index_roots()],
+    }
+    if db_path.is_file():
+        try:
+            conn = sqlite3.connect(str(db_path), timeout=5.0)
+            conn.row_factory = sqlite3.Row
+            row = conn.execute(
+                "SELECT COUNT(*) AS cnt, COALESCE(SUM(size), 0) AS bytes FROM files"
+            ).fetchone()
+            stats["indexed_files"] = int(row["cnt"])
+            stats["total_bytes"] = int(row["bytes"])
+            meta = dict(conn.execute("SELECT key, value FROM meta").fetchall())
+            if meta.get("backend"):
+                stats["backend"] = meta["backend"]
+            stats["last_indexed"] = meta.get("last_indexed")
+            conn.close()
+        except sqlite3.Error:
+            pass
+
+    print(json.dumps(stats, ensure_ascii=False))
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Kora OS local semantic & FTS5 file indexer")
+    parser.add_argument("--index", action="store_true", help="Index Documents and Downloads")
+    parser.add_argument("--force", action="store_true", help="Ignore battery/AC power check")
+    parser.add_argument("--query", type=str, help="Query indexed files and print JSON list")
+    parser.add_argument("--limit", type=int, default=DEFAULT_LIMIT, help="Max query results")
+    parser.add_argument("--status", action="store_true", help="Print indexer status as JSON")
+    args = parser.parse_args()
+
+    if args.index:
+        return cmd_index(force=args.force)
+    if args.query is not None:
+        return cmd_query(args.query, max(1, args.limit))
+    if args.status:
+        return cmd_status()
+
+    parser.print_help()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

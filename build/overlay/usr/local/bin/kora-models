@@ -1,0 +1,484 @@
+#!/usr/bin/env python3
+"""Kora AI Models Manager — catalog, install/remove local quantized models, and Tier 2 config.
+
+Supports KORA_TEST_ROOT for isolated lifecycle testing without modifying host user files.
+"""
+
+from __future__ import annotations
+
+import argparse
+import dataclasses
+import hashlib
+import json
+import os
+import sys
+import tempfile
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+DEFAULT_CONFIG: dict[str, Any] = {
+    "engine": "auto",
+    "mem_budget_mb": 160,
+    "tier1_url": "http://127.0.0.1:8088",
+    "tier1_model": "qwen2.5-0.5b-q4",
+    "idle_ttl": 60,
+    "tier2_url": "",
+    "tier2_model": "",
+    "tier2_key": "",
+}
+
+LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1"}
+LOCAL_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+@dataclasses.dataclass(frozen=True)
+class Paths:
+    is_test: bool
+    config_file: Path
+    privacy_flag: Path
+    user_models_dir: Path
+    system_models_dir: Path
+    catalog_file: Path
+
+
+def resolve_paths() -> Paths:
+    """Resolve config, model storage, privacy flag, and catalog paths."""
+    repo_catalog = Path(__file__).resolve().parents[2] / "share" / "kora" / "models" / "catalog.json"
+    sys_catalog = Path("/usr/share/kora/models/catalog.json")
+    env_catalog = os.environ.get("KORA_MODELS_CATALOG", "").strip()
+
+    raw_root = os.environ.get("KORA_TEST_ROOT", "").strip()
+    if raw_root:
+        root = Path(raw_root)
+        test_catalog = root / "usr" / "share" / "kora" / "models" / "catalog.json"
+        catalog = _first_existing(
+            [Path(env_catalog)] if env_catalog else []
+            + [test_catalog, repo_catalog, sys_catalog],
+            fallback=test_catalog,
+        )
+        return Paths(
+            is_test=True,
+            config_file=root / ".config" / "kora" / "ai-models.json",
+            privacy_flag=root / ".config" / "kora" / "privacy.enabled",
+            user_models_dir=root / ".local" / "share" / "kora" / "models",
+            system_models_dir=root / "usr" / "share" / "kora" / "models",
+            catalog_file=catalog,
+        )
+
+    home = Path.home()
+    config_home = Path(os.environ.get("XDG_CONFIG_HOME") or (home / ".config"))
+    data_home = Path(os.environ.get("XDG_DATA_HOME") or (home / ".local" / "share"))
+    catalog = _first_existing(
+        ([Path(env_catalog)] if env_catalog else []) + [sys_catalog, repo_catalog],
+        fallback=sys_catalog,
+    )
+    return Paths(
+        is_test=False,
+        config_file=config_home / "kora" / "ai-models.json",
+        privacy_flag=config_home / "kora" / "privacy.enabled",
+        user_models_dir=data_home / "kora" / "models",
+        system_models_dir=Path("/usr/share/kora/models"),
+        catalog_file=catalog,
+    )
+
+
+def _first_existing(candidates: list[Path], fallback: Path) -> Path:
+    for cand in candidates:
+        if cand.is_file():
+            return cand
+    return fallback
+
+
+def emit_json(payload: Any, exit_code: int = 0) -> int:
+    print(json.dumps(payload, ensure_ascii=False, indent=2))
+    return exit_code
+
+
+def emit_error(code: str, message: str, extra: dict[str, Any] | None = None) -> int:
+    payload: dict[str, Any] = {"ok": False, "error": code, "message": message}
+    if extra:
+        payload.update(extra)
+    return emit_json(payload, exit_code=1)
+
+
+def load_catalog(catalog_file: Path) -> list[dict[str, Any]]:
+    if not catalog_file.is_file():
+        raise FileNotFoundError(f"Catalog file not found: {catalog_file}")
+    raw = json.loads(catalog_file.read_text(encoding="utf-8"))
+    items = raw.get("models") if isinstance(raw, dict) else raw
+    if not isinstance(items, list):
+        raise ValueError("Catalog JSON must be a list of model entries")
+    return [entry for entry in items if isinstance(entry, dict) and entry.get("id")]
+
+
+def load_config(config_file: Path) -> dict[str, Any]:
+    cfg = dict(DEFAULT_CONFIG)
+    if not config_file.is_file():
+        return cfg
+    try:
+        loaded = json.loads(config_file.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return cfg
+    if not isinstance(loaded, dict):
+        return cfg
+
+    for key in ("engine", "tier1_url", "tier1_model", "tier2_url", "tier2_model", "tier2_key"):
+        if key in loaded and loaded[key] is not None:
+            cfg[key] = str(loaded[key])
+    try:
+        mb = int(loaded.get("mem_budget_mb", cfg["mem_budget_mb"]))
+        if mb >= 32:
+            cfg["mem_budget_mb"] = mb
+    except (TypeError, ValueError):
+        pass
+    try:
+        ttl = int(loaded.get("idle_ttl", cfg["idle_ttl"]))
+        if ttl >= 1:
+            cfg["idle_ttl"] = ttl
+    except (TypeError, ValueError):
+        pass
+    return cfg
+
+
+def save_config(config_file: Path, cfg: dict[str, Any]) -> None:
+    config_file.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=config_file.parent, prefix=".ai-models.", suffix=".tmp")
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(cfg, fh, ensure_ascii=False, indent=2)
+            fh.write("\n")
+        os.chmod(tmp_path, 0o600)
+        os.replace(tmp_path, config_file)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def find_installed(paths: Paths, filename: str) -> tuple[Path | None, str | None]:
+    user_path = paths.user_models_dir / filename
+    if user_path.is_file():
+        return user_path, "user"
+    sys_path = paths.system_models_dir / filename
+    if sys_path.is_file():
+        return sys_path, "system"
+    return None, None
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        while True:
+            chunk = fh.read(65536)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def build_model_view(paths: Paths, entry: dict[str, Any]) -> dict[str, Any]:
+    filename = str(entry.get("filename") or f"{entry['id']}.bin")
+    installed_path, source = find_installed(paths, filename)
+    return {
+        "id": str(entry["id"]),
+        "name": str(entry.get("name") or entry["id"]),
+        "kind": str(entry.get("kind") or "slm"),
+        "filename": filename,
+        "url": str(entry.get("url") or ""),
+        "size_mb": entry.get("size_mb", 0),
+        "sha256": str(entry.get("sha256") or ""),
+        "installed": installed_path is not None,
+        "path": str(installed_path) if installed_path else None,
+        "source": source,
+    }
+
+
+def cmd_list(paths: Paths, kind: str | None) -> int:
+    try:
+        catalog = load_catalog(paths.catalog_file)
+    except (OSError, ValueError) as exc:
+        return emit_error("catalog_error", str(exc))
+
+    views = [build_model_view(paths, entry) for entry in catalog]
+    if kind:
+        views = [item for item in views if item["kind"] == kind]
+    return emit_json(views)
+
+
+def cmd_status(paths: Paths) -> int:
+    try:
+        catalog = load_catalog(paths.catalog_file)
+    except (OSError, ValueError) as exc:
+        return emit_error("catalog_error", str(exc))
+
+    cfg = load_config(paths.config_file)
+    privacy_enabled = paths.privacy_flag.exists()
+    views = [build_model_view(paths, entry) for entry in catalog]
+    installed = [m["id"] for m in views if m["installed"]]
+    missing = [m["id"] for m in views if not m["installed"]]
+
+    tier1_model = cfg["tier1_model"]
+    tier1_installed = any(m["id"] == tier1_model and m["installed"] for m in views)
+    tier2_configured = bool(cfg["tier2_url"].strip())
+
+    return emit_json({
+        "catalog_path": str(paths.catalog_file),
+        "models_dir": str(paths.user_models_dir),
+        "config_path": str(paths.config_file),
+        "total": len(views),
+        "installed_count": len(installed),
+        "installed": installed,
+        "missing": missing,
+        "tier1": {
+            "url": cfg["tier1_url"],
+            "model": tier1_model,
+            "installed": tier1_installed,
+            "idle_ttl": cfg["idle_ttl"],
+        },
+        "tier2": {
+            "configured": tier2_configured,
+            "url": cfg["tier2_url"],
+            "model": cfg["tier2_model"],
+            "key_set": bool(cfg["tier2_key"]),
+            "blocked_by_privacy": privacy_enabled,
+        },
+        "privacy_enabled": privacy_enabled,
+        "idle_ttl": cfg["idle_ttl"],
+    })
+
+
+def _open_download(url: str) -> Any:
+    parsed = urllib.parse.urlparse(url)
+    scheme = parsed.scheme.lower()
+    if scheme not in ("http", "https", "file"):
+        raise ValueError(f"Unsupported URL scheme: {scheme or 'none'}")
+    req = urllib.request.Request(url, headers={"User-Agent": "kora-models/0.5"})
+    if scheme in ("http", "https") and (parsed.hostname or "").lower() in LOCAL_HOSTS:
+        return LOCAL_OPENER.open(req, timeout=60)
+    return urllib.request.urlopen(req, timeout=60)
+
+
+def cmd_install(paths: Paths, model_id: str, force: bool) -> int:
+    try:
+        catalog = load_catalog(paths.catalog_file)
+    except (OSError, ValueError) as exc:
+        return emit_error("catalog_error", str(exc))
+
+    entry = next((item for item in catalog if item.get("id") == model_id), None)
+    if entry is None:
+        return emit_error("unknown_model", f"Model '{model_id}' not found in catalog")
+
+    filename = str(entry.get("filename") or f"{model_id}.bin")
+    url = str(entry.get("url") or "").strip()
+    expected_sha = str(entry.get("sha256") or "").strip().lower()
+    dest_path = paths.user_models_dir / filename
+
+    if dest_path.is_file() and not force:
+        if not expected_sha or sha256_file(dest_path) == expected_sha:
+            return emit_json({
+                "ok": True,
+                "id": model_id,
+                "path": str(dest_path),
+                "bytes": dest_path.stat().st_size,
+                "already_installed": True,
+                "sha256_verified": bool(expected_sha),
+            })
+
+    if not url:
+        return emit_error("missing_url", f"Model '{model_id}' has no download URL")
+
+    paths.user_models_dir.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=paths.user_models_dir, prefix=f".{filename}.", suffix=".part")
+    tmp_path = Path(tmp_name)
+    hasher = hashlib.sha256()
+    total_bytes = 0
+
+    try:
+        with os.fdopen(fd, "wb") as out_fh:
+            with _open_download(url) as resp:
+                while True:
+                    chunk = resp.read(65536)
+                    if not chunk:
+                        break
+                    out_fh.write(chunk)
+                    hasher.update(chunk)
+                    total_bytes += len(chunk)
+        digest = hasher.hexdigest().lower()
+        if expected_sha and digest != expected_sha:
+            tmp_path.unlink(missing_ok=True)
+            return emit_error(
+                "sha256_mismatch",
+                f"SHA-256 verification failed for '{model_id}'",
+                {"expected": expected_sha, "actual": digest},
+            )
+        os.chmod(tmp_path, 0o644)
+        os.replace(tmp_path, dest_path)
+    except (urllib.error.URLError, urllib.error.HTTPError, OSError, ValueError) as exc:
+        tmp_path.unlink(missing_ok=True)
+        return emit_error("download_failed", f"Failed to download '{model_id}': {exc}")
+
+    return emit_json({
+        "ok": True,
+        "id": model_id,
+        "path": str(dest_path),
+        "bytes": total_bytes,
+        "sha256": digest,
+        "sha256_verified": bool(expected_sha),
+        "already_installed": False,
+    })
+
+
+def cmd_remove(paths: Paths, model_id: str) -> int:
+    try:
+        catalog = load_catalog(paths.catalog_file)
+    except (OSError, ValueError) as exc:
+        return emit_error("catalog_error", str(exc))
+
+    entry = next((item for item in catalog if item.get("id") == model_id), None)
+    if entry is None:
+        return emit_error("unknown_model", f"Model '{model_id}' not found in catalog")
+
+    filename = str(entry.get("filename") or f"{model_id}.bin")
+    user_path = paths.user_models_dir / filename
+    if user_path.is_file():
+        try:
+            user_path.unlink()
+        except OSError as exc:
+            return emit_error("remove_failed", str(exc))
+        return emit_json({"ok": True, "id": model_id, "removed": True, "path": str(user_path)})
+
+    sys_path = paths.system_models_dir / filename
+    if sys_path.is_file():
+        if paths.is_test:
+            sys_path.unlink()
+            return emit_json({"ok": True, "id": model_id, "removed": True, "path": str(sys_path)})
+        return emit_error(
+            "system_model",
+            f"Model '{model_id}' is installed system-wide at {sys_path}",
+        )
+
+    return emit_json({
+        "ok": True,
+        "id": model_id,
+        "removed": False,
+        "message": "Model is not installed",
+    })
+
+
+def cmd_config(
+    paths: Paths,
+    tier2_url: str | None,
+    tier2_model: str | None,
+    tier2_key: str | None,
+    ttl: int | None,
+    engine: str | None = None,
+    mem_budget_mb: int | None = None,
+) -> int:
+    cfg = load_config(paths.config_file)
+    changed = False
+
+    if engine is not None:
+        cfg["engine"] = engine.strip().lower()
+        changed = True
+
+    if mem_budget_mb is not None:
+        if mem_budget_mb < 32:
+            return emit_error("invalid_mem_budget", "mem_budget_mb must be >= 32")
+        cfg["mem_budget_mb"] = mem_budget_mb
+        changed = True
+
+    if tier2_url is not None:
+        cleaned = tier2_url.strip()
+        if cleaned:
+            parsed = urllib.parse.urlparse(cleaned)
+            if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+                return emit_error("invalid_url", f"Invalid Tier 2 URL: {cleaned}")
+        cfg["tier2_url"] = cleaned
+        changed = True
+
+    if tier2_model is not None:
+        cfg["tier2_model"] = tier2_model.strip()
+        changed = True
+
+    if tier2_key is not None:
+        cfg["tier2_key"] = tier2_key.strip()
+        changed = True
+
+    if ttl is not None:
+        if ttl < 1:
+            return emit_error("invalid_ttl", "TTL must be >= 1 second")
+        cfg["idle_ttl"] = ttl
+        changed = True
+
+    if changed:
+        try:
+            save_config(paths.config_file, cfg)
+        except OSError as exc:
+            return emit_error("config_write_failed", str(exc))
+
+    return emit_json({
+        "ok": True,
+        "config_path": str(paths.config_file),
+        "engine": cfg["engine"],
+        "mem_budget_mb": cfg["mem_budget_mb"],
+        "tier1_url": cfg["tier1_url"],
+        "tier1_model": cfg["tier1_model"],
+        "tier2_url": cfg["tier2_url"],
+        "tier2_model": cfg["tier2_model"],
+        "tier2_key_set": bool(cfg["tier2_key"]),
+        "idle_ttl": cfg["idle_ttl"],
+    })
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Kora AI Models Manager")
+    sub = parser.add_subparsers(dest="cmd")
+
+    list_p = sub.add_parser("list", help="List catalog models with installation status")
+    list_p.add_argument("--kind", choices=("slm", "voice", "embed"), help="Filter by model kind")
+
+    sub.add_parser("status", help="Show AI models and Tier 1/Tier 2 status as JSON")
+
+    inst_p = sub.add_parser("install", help="Download and install a model by ID")
+    inst_p.add_argument("id", help="Model ID from catalog.json")
+    inst_p.add_argument("--force", action="store_true", help="Re-download even if already installed")
+
+    rem_p = sub.add_parser("remove", help="Remove an installed user model by ID")
+    rem_p.add_argument("id", help="Model ID from catalog.json")
+
+    cfg_p = sub.add_parser("config", help="View or update Tier 1 engine, Tier 2 cloud endpoint, and idle TTL")
+    cfg_p.add_argument("--engine", choices=("auto", "cheetah", "llamacpp"), default=None, help="Tier 1 local engine")
+    cfg_p.add_argument("--mem-budget-mb", type=int, default=None, help="Kora-Cheetah RAM budget in MB")
+    cfg_p.add_argument("--tier2-url", default=None, help="OpenAI-compatible base or chat completions URL")
+    cfg_p.add_argument("--tier2-model", default=None, help="Tier 2 model identifier")
+    cfg_p.add_argument("--tier2-key", default=None, help="Tier 2 Bearer API key")
+    cfg_p.add_argument("--ttl", type=int, default=None, help="Tier 1 idle shutdown TTL in seconds")
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    paths = resolve_paths()
+
+    if args.cmd == "list":
+        return cmd_list(paths, args.kind)
+    if args.cmd == "status":
+        return cmd_status(paths)
+    if args.cmd == "install":
+        return cmd_install(paths, args.id, force=args.force)
+    if args.cmd == "remove":
+        return cmd_remove(paths, args.id)
+    if args.cmd == "config":
+        return cmd_config(paths, args.tier2_url, args.tier2_model, args.tier2_key, args.ttl, args.engine, args.mem_budget_mb)
+
+    parser.print_help()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

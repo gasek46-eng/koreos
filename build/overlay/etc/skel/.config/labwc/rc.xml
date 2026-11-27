@@ -1,7 +1,8 @@
 <?xml version="1.0"?><labwc_config>
 <theme><name>Kora</name><cornerRadius>10</cornerRadius><font><name>Inter</name><size>10</size></font></theme>
 <keyboard>
- <keybind key="W-space"><action name="Execute" command="wofi --show drun"/></keybind>
+ <keybind key="W-space"><action name="Execute" command="kora-intent-bar"/></keybind>
+ <keybind key="W-v"><action name="Execute" command="kora-voice --toggle"/></keybind>
  <keybind key="W-Return"><action name="Execute" command="foot"/></keybind>
  <keybind key="W-i"><action name="Execute" command="kora-settings"/></keybind>
  <keybind key="W-q"><action name="Close"/></keybind>

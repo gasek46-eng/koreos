@@ -3,8 +3,36 @@
 [ -e ~/.config/kora/theme ] && [ -e ~/.config/waybar/style.css ] || kora-theme night --noapply
 swaybg -i ~/.config/kora/wallpaper -m fill &
 mako &
+
+start_ai_unit() {
+  unit="$1"
+  if [ "$HAS_SYSTEMD_USER" = 1 ] && systemctl --user start "${unit}.service" >/dev/null 2>&1; then
+    return 0
+  fi
+  bin=$(command -v "$unit" 2>/dev/null) || return 0
+  if ! pgrep -u "$(id -u)" -f "$bin" >/dev/null 2>&1; then
+    "$bin" >/dev/null 2>&1 &
+  fi
+}
+
+HAS_SYSTEMD_USER=0
+if command -v systemctl >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1; then
+  HAS_SYSTEMD_USER=1
+  systemctl --user import-environment WAYLAND_DISPLAY XDG_CURRENT_DESKTOP DISPLAY HYPRLAND_INSTANCE_SIGNATURE >/dev/null 2>&1 || true
+  command -v dbus-update-activation-environment >/dev/null 2>&1 && \
+    dbus-update-activation-environment --systemd WAYLAND_DISPLAY XDG_CURRENT_DESKTOP DISPLAY HYPRLAND_INSTANCE_SIGNATURE >/dev/null 2>&1 || true
+fi
+
+for u in kora-agentd kora-oom-guard kora-doctor-daemon; do
+  start_ai_unit "$u"
+done
+
 kora-panel top & kora-panel dock &
 [ -e ~/.config/kora/night ] && wlsunset -t 4000 -T 6500 -S 07:00 -s 20:00 &
-if ! grep -qw boot=casper /proc/cmdline; then
-  if [ -n "$HYPRLAND_INSTANCE_SIGNATURE" ]; then hypridle & else swayidle -w timeout 300 kora-lock before-sleep kora-lock & fi
+if ! grep -qw boot=casper /proc/cmdline 2>/dev/null; then
+  if [ -n "$HYPRLAND_INSTANCE_SIGNATURE" ]; then
+    hypridle &
+  else
+    swayidle -w timeout 300 kora-lock timeout 300 'kora-semantic-indexer --index' before-sleep kora-lock &
+  fi
 fi

@@ -1,0 +1,13 @@
+[Unit]
+Description=Kora PSI Memory & OOM Guard Daemon
+After=graphical-session.target
+
+[Service]
+Type=simple
+Slice=kora-agents.slice
+ExecStart=/usr/local/bin/kora-oom-guard
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

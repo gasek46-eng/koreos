@@ -1,0 +1,928 @@
+#!/usr/bin/env python3
+"""Kora SLM Controller — Tier 1 local llama-server (60s idle TTL) + Tier 2 OpenAI-compatible client.
+
+Usage:
+  kora-slm-ctl query [--text] [--tier auto|1|2] [--model NAME] <text>
+  kora-slm-ctl status
+  kora-slm-ctl stop
+  kora-slm-ctl serve
+"""
+
+from __future__ import annotations
+
+import argparse
+import dataclasses
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+HOST = "127.0.0.1"
+DEFAULT_PORT = 8088
+DEFAULT_IDLE_TTL = 60
+DEFAULT_MODEL_NAME = "qwen2.5-0.5b-q4"
+DEFAULT_SYSTEM_PROMPT = "You are Kora OS local assistant. Reply concisely."
+LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1"}
+LOCAL_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+@dataclasses.dataclass(frozen=True)
+class EnvPaths:
+    is_test: bool
+    config_file: Path
+    privacy_flag: Path
+    user_models_dir: Path
+    system_models_dir: Path
+
+
+def resolve_env_paths() -> EnvPaths:
+    raw_root = os.environ.get("KORA_TEST_ROOT", "").strip()
+    if raw_root:
+        root = Path(raw_root)
+        return EnvPaths(
+            is_test=True,
+            config_file=root / ".config" / "kora" / "ai-models.json",
+            privacy_flag=root / ".config" / "kora" / "privacy.enabled",
+            user_models_dir=root / ".local" / "share" / "kora" / "models",
+            system_models_dir=root / "usr" / "share" / "kora" / "models",
+        )
+    home = Path.home()
+    config_home = Path(os.environ.get("XDG_CONFIG_HOME") or (home / ".config"))
+    data_home = Path(os.environ.get("XDG_DATA_HOME") or (home / ".local" / "share"))
+    return EnvPaths(
+        is_test=False,
+        config_file=config_home / "kora" / "ai-models.json",
+        privacy_flag=config_home / "kora" / "privacy.enabled",
+        user_models_dir=data_home / "kora" / "models",
+        system_models_dir=Path("/usr/share/kora/models"),
+    )
+
+
+def load_ai_config(paths: EnvPaths) -> dict[str, Any]:
+    cfg: dict[str, Any] = {
+        "engine": "auto",
+        "mem_budget_mb": 160,
+        "tier1_url": f"http://{HOST}:{DEFAULT_PORT}",
+        "tier1_model": DEFAULT_MODEL_NAME,
+        "idle_ttl": DEFAULT_IDLE_TTL,
+        "tier2_url": "",
+        "tier2_model": "",
+        "tier2_key": "",
+    }
+    if not paths.config_file.is_file():
+        return cfg
+    try:
+        raw = json.loads(paths.config_file.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return cfg
+    if not isinstance(raw, dict):
+        return cfg
+
+    for key in ("engine", "tier1_url", "tier1_model", "tier2_url", "tier2_model", "tier2_key"):
+        if raw.get(key) is not None:
+            cfg[key] = str(raw[key]).strip()
+    try:
+        mb = int(raw.get("mem_budget_mb", cfg["mem_budget_mb"]))
+        if mb >= 32:
+            cfg["mem_budget_mb"] = mb
+    except (TypeError, ValueError):
+        pass
+    if isinstance(raw.get("tier2"), dict):
+        t2 = raw["tier2"]
+        cfg["tier2_url"] = str(t2.get("url") or cfg["tier2_url"]).strip()
+        cfg["tier2_model"] = str(t2.get("model") or cfg["tier2_model"]).strip()
+        cfg["tier2_key"] = str(t2.get("api_key") or t2.get("key") or cfg["tier2_key"]).strip()
+    try:
+        ttl = int(raw.get("idle_ttl", cfg["idle_ttl"]))
+        if ttl >= 1:
+            cfg["idle_ttl"] = ttl
+    except (TypeError, ValueError):
+        pass
+    return cfg
+
+
+def get_port(cfg: dict[str, Any]) -> int:
+    env_port = os.environ.get("KORA_SLM_PORT", "").strip()
+    if env_port:
+        try:
+            return int(env_port)
+        except ValueError:
+            pass
+    parsed = urllib.parse.urlparse(cfg.get("tier1_url", ""))
+    if parsed.port:
+        return parsed.port
+    return DEFAULT_PORT
+
+
+def get_idle_ttl(cfg: dict[str, Any]) -> int:
+    env_ttl = os.environ.get("KORA_SLM_IDLE_TTL", "").strip()
+    if env_ttl:
+        try:
+            val = int(env_ttl)
+            if val >= 1:
+                return val
+        except ValueError:
+            pass
+    return int(cfg.get("idle_ttl", DEFAULT_IDLE_TTL))
+
+
+def is_privacy_enabled(paths: EnvPaths) -> bool:
+    return paths.privacy_flag.exists()
+
+
+def get_model_path(paths: EnvPaths, cfg: dict[str, Any], model_override: str | None = None) -> Path:
+    env_model = os.environ.get("KORA_SLM_MODEL", "").strip()
+    if env_model and not model_override:
+        return Path(env_model).expanduser()
+
+    if model_override:
+        cand = Path(model_override).expanduser()
+        if cand.is_file() or os.sep in model_override:
+            return cand
+        if model_override.endswith((".kora4", ".safetensors", ".gguf")):
+            names = [model_override]
+        else:
+            names = [f"{model_override}.kora4", f"{model_override}.safetensors", f"{model_override}.gguf"]
+    else:
+        t1 = str(cfg.get("tier1_model") or DEFAULT_MODEL_NAME).strip()
+        if t1.endswith((".kora4", ".safetensors", ".gguf")):
+            names = [t1]
+        else:
+            names = [f"{t1}.kora4", f"{t1}.safetensors", f"{t1}.gguf"]
+        for fallback in (
+            "qwen1.5-moe-14b-cheetah.kora4",
+            "qwen2.5-1.5b-cheetah.safetensors",
+            "qwen2.5-0.5b-q4.gguf",
+            "qwen2.5-coder-0.5b-q4.gguf",
+        ):
+            if fallback not in names:
+                names.append(fallback)
+
+    for name in names:
+        for directory in (paths.user_models_dir, paths.system_models_dir):
+            candidate = directory / name
+            if candidate.is_file():
+                return candidate
+    return paths.system_models_dir / names[0]
+
+
+def get_runtime_dir() -> Path:
+    base = os.environ.get("XDG_RUNTIME_DIR") or f"/tmp/kora-runtime-{os.getuid()}"
+    path = Path(base)
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def get_paths() -> tuple[Path, Path, Path, Path]:
+    rt = get_runtime_dir()
+    return (
+        rt / "kora-slm.pid",
+        rt / "kora-slm-watchdog.pid",
+        rt / "kora-slm.activity",
+        rt / "kora-slm.log",
+    )
+
+
+def find_llama_server() -> str | None:
+    override = os.environ.get("KORA_LLAMA_SERVER")
+    if override is not None:
+        return override if (os.path.isfile(override) and os.access(override, os.X_OK)) else None
+    found = shutil.which("llama-server")
+    if found:
+        return found
+    for cand in ("/usr/local/bin/llama-server", "/usr/bin/llama-server"):
+        if os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    return None
+
+
+def find_cheetah_server(is_test: bool = False) -> str | None:
+    override = os.environ.get("KORA_CHEETAH_SERVER")
+    if override is not None:
+        return override if (os.path.isfile(override) and os.access(override, os.X_OK)) else None
+    if is_test:
+        return None
+    found = shutil.which("kora-cheetah")
+    if found:
+        return found
+    for cand in ("/usr/local/bin/kora-cheetah", "/usr/bin/kora-cheetah"):
+        if os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    return None
+
+
+def detect_hardware_profile() -> dict[str, Any]:
+    simd = "scalar"
+    if os.uname().machine in ("aarch64", "arm64"):
+        simd = "neon"
+    else:
+        cpuinfo = Path("/proc/cpuinfo")
+        if cpuinfo.is_file():
+            txt = cpuinfo.read_text(encoding="utf-8", errors="ignore").lower()
+            if "avx2" in txt:
+                simd = "avx2"
+            elif "sse4_2" in txt:
+                simd = "sse4.2"
+
+    ssd = True
+    for dev in ("nvme0n1", "sda", "vda", "mmcblk0"):
+        rot = Path(f"/sys/block/{dev}/queue/rotational")
+        if rot.is_file():
+            ssd = rot.read_text(encoding="utf-8", errors="ignore").strip() == "0"
+            break
+
+    live_boot = False
+    cmdline = Path("/proc/cmdline")
+    if cmdline.is_file():
+        live_boot = "boot=casper" in cmdline.read_text(encoding="utf-8", errors="ignore")
+
+    return {"simd": simd, "ssd": ssd, "live_boot": live_boot}
+
+
+def select_tier1_runtime(
+    paths: EnvPaths,
+    cfg: dict[str, Any],
+    model: Path,
+    engine_override: str | None = None,
+) -> tuple[str, str | None, dict[str, Any]]:
+    pref = (engine_override or os.environ.get("KORA_SLM_ENGINE") or cfg.get("engine") or "auto").strip().lower()
+    cheetah_bin = find_cheetah_server(paths.is_test)
+    llama_bin = find_llama_server()
+    hw = detect_hardware_profile()
+
+    if pref == "cheetah":
+        return "cheetah", cheetah_bin, hw
+    if pref == "llamacpp":
+        return "llamacpp", llama_bin, hw
+
+    # Auto mode: prefer kora-cheetah for .kora4/.safetensors or on SSD (non-live) when installed
+    if model.suffix.lower() in (".kora4", ".safetensors") and cheetah_bin:
+        return "cheetah", cheetah_bin, hw
+    if cheetah_bin and ((hw["ssd"] and not hw["live_boot"]) or not llama_bin):
+        return "cheetah", cheetah_bin, hw
+    if llama_bin:
+        return "llamacpp", llama_bin, hw
+    return ("cheetah", cheetah_bin, hw) if cheetah_bin else ("llamacpp", None, hw)
+
+
+def is_pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return False
+    stat_file = Path(f"/proc/{pid}/stat")
+    if stat_file.is_file():
+        try:
+            parts = stat_file.read_text(encoding="utf-8", errors="ignore").split()
+            if len(parts) > 2 and parts[2] == "Z":
+                return False
+        except OSError:
+            pass
+    return True
+
+
+def read_pid(path: Path) -> int | None:
+    if not path.is_file():
+        return None
+    try:
+        pid = int(path.read_text(encoding="utf-8").strip())
+    except (OSError, ValueError):
+        return None
+    return pid if is_pid_alive(pid) else None
+
+
+def safe_unlink(path: Path) -> None:
+    try:
+        path.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def touch_activity() -> None:
+    _, _, activity_file, _ = get_paths()
+    try:
+        activity_file.write_text(f"{time.time():.3f}", encoding="utf-8")
+    except OSError:
+        pass
+
+
+def read_activity() -> float | None:
+    _, _, activity_file, _ = get_paths()
+    if not activity_file.is_file():
+        return None
+    try:
+        return float(activity_file.read_text(encoding="utf-8").strip())
+    except (OSError, ValueError):
+        try:
+            return activity_file.stat().st_mtime
+        except OSError:
+            return None
+
+
+def http_health(port: int, timeout: float = 1.5) -> bool:
+    url = f"http://{HOST}:{port}/health"
+    try:
+        with LOCAL_OPENER.open(url, timeout=timeout) as resp:
+            return resp.status == 200
+    except Exception:
+        return False
+
+
+def terminate_pid(pid: int) -> bool:
+    if not is_pid_alive(pid):
+        return False
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        try:
+            os.kill(pid, sig)
+        except OSError:
+            return True
+        deadline = time.monotonic() + (3.0 if sig == signal.SIGTERM else 1.0)
+        while time.monotonic() < deadline:
+            if not is_pid_alive(pid):
+                return True
+            time.sleep(0.1)
+    return not is_pid_alive(pid)
+
+
+def stop_server(stop_watchdog: bool = True) -> bool:
+    pid_file, wd_pid_file, activity_file, _ = get_paths()
+    stopped = False
+    pid = read_pid(pid_file)
+    if pid:
+        stopped = terminate_pid(pid)
+    safe_unlink(pid_file)
+    safe_unlink(activity_file)
+
+    if stop_watchdog:
+        wd_pid = read_pid(wd_pid_file)
+        if wd_pid and wd_pid != os.getpid():
+            terminate_pid(wd_pid)
+        safe_unlink(wd_pid_file)
+    return stopped
+
+
+def spawn_tier1_server(
+    engine_name: str,
+    binary: str,
+    model: Path,
+    port: int,
+    mem_budget_mb: int = 160,
+) -> subprocess.Popen[bytes]:
+    pid_file, _, _, log_file = get_paths()
+    if engine_name == "cheetah":
+        cmd = [
+            binary,
+            "serve",
+            "-m", str(model),
+            "--host", HOST,
+            "--port", str(port),
+            "--mem-budget-mb", str(mem_budget_mb),
+            "--direct-io",
+            "--sched-idle",
+            "--ioprio-idle",
+            "--thermal-limit", "78",
+            "--kv-q8",
+            "--psi-guard",
+        ]
+    else:
+        cmd = [
+            binary,
+            "-m", str(model),
+            "--host", HOST,
+            "--port", str(port),
+            "-c", "2048",
+            "-t", "2",
+        ]
+    log_fh = log_file.open("ab")
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=log_fh,
+            stderr=log_fh,
+            start_new_session=True,
+        )
+    finally:
+        log_fh.close()
+    pid_file.write_text(str(proc.pid), encoding="utf-8")
+    touch_activity()
+    return proc
+
+
+def ensure_watchdog() -> None:
+    _, wd_pid_file, _, _ = get_paths()
+    if read_pid(wd_pid_file):
+        return
+    proc = subprocess.Popen(
+        [sys.executable, os.path.abspath(__file__), "_watchdog"],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    wd_pid_file.write_text(str(proc.pid), encoding="utf-8")
+
+
+def try_start_systemd_unit(paths: EnvPaths, port: int) -> bool:
+    if paths.is_test or os.environ.get("KORA_SLM_MODEL") or port != DEFAULT_PORT:
+        return False
+    systemctl = shutil.which("systemctl")
+    if not systemctl:
+        return False
+    try:
+        res = subprocess.run(
+            [systemctl, "--user", "start", "kora-slm.service"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+        )
+        return res.returncode == 0
+    except Exception:
+        return False
+
+
+def wait_until_ready(port: int, proc: subprocess.Popen[bytes] | None = None, timeout: float = 20.0) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if proc is not None and proc.poll() is not None:
+            return False
+        if http_health(port, timeout=1.0):
+            return True
+        time.sleep(0.25)
+    return False
+
+
+def build_chat_endpoint(base_url: str) -> str:
+    cleaned = base_url.strip().rstrip("/")
+    parsed = urllib.parse.urlparse(cleaned)
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+        raise ValueError(f"Invalid OpenAI-compatible URL: {base_url!r}")
+    path = parsed.path.rstrip("/")
+    if path.endswith("/chat/completions"):
+        return cleaned
+    if not path:
+        return f"{cleaned}/v1/chat/completions"
+    return f"{cleaned}/chat/completions"
+
+
+def post_openai_json(
+    url: str,
+    payload: dict[str, Any],
+    *,
+    api_key: str = "",
+    timeout: float = 45.0,
+) -> tuple[int, dict[str, Any]]:
+    data = json.dumps(payload).encode("utf-8")
+    headers = {"Content-Type": "application/json"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    req = urllib.request.Request(url, data=data, headers=headers, method="POST")
+
+    parsed = urllib.parse.urlparse(url)
+    is_local = (parsed.hostname or "").lower() in LOCAL_HOSTS
+    try:
+        ctx = LOCAL_OPENER.open(req, timeout=timeout) if is_local else urllib.request.urlopen(req, timeout=timeout)
+        with ctx as resp:
+            body = json.loads(resp.read().decode("utf-8"))
+            return resp.status, body if isinstance(body, dict) else {"content": str(body)}
+    except urllib.error.HTTPError as exc:
+        err_msg = exc.reason
+        try:
+            raw = exc.read().decode("utf-8", errors="ignore")
+            parsed_err = json.loads(raw) if raw else {}
+            if isinstance(parsed_err, dict):
+                err_obj = parsed_err.get("error")
+                if isinstance(err_obj, dict) and err_obj.get("message"):
+                    err_msg = str(err_obj["message"])
+                elif err_obj:
+                    err_msg = str(err_obj)
+        except Exception:
+            pass
+        return exc.code, {"error": err_msg}
+    except (urllib.error.URLError, OSError, ValueError) as exc:
+        return 0, {"error": str(exc)}
+
+
+def extract_chat_reply(body: dict[str, Any]) -> str:
+    choices = body.get("choices")
+    if isinstance(choices, list) and choices:
+        choice = choices[0] or {}
+        if isinstance(choice, dict):
+            msg = choice.get("message")
+            if isinstance(msg, dict) and msg.get("content"):
+                return str(msg["content"]).strip()
+            if choice.get("text"):
+                return str(choice["text"]).strip()
+    if body.get("content"):
+        return str(body["content"]).strip()
+    return ""
+
+
+def emit_error(code: str, message: str, text_mode: bool, extra: dict[str, Any] | None = None) -> int:
+    if text_mode:
+        print(message, file=sys.stderr)
+    else:
+        payload: dict[str, Any] = {"ok": False, "error": code, "message": message}
+        if extra:
+            payload.update(extra)
+        print(json.dumps(payload, ensure_ascii=False))
+    return 1
+
+
+def emit_success(
+    reply: str,
+    text_mode: bool,
+    *,
+    tier: int,
+    model: str,
+    extra: dict[str, Any] | None = None,
+) -> int:
+    if text_mode:
+        print(reply)
+    else:
+        payload: dict[str, Any] = {
+            "ok": True,
+            "tier": tier,
+            "response": reply,
+            "model": model,
+        }
+        if extra:
+            payload.update(extra)
+        print(json.dumps(payload, ensure_ascii=False))
+    return 0
+
+
+def query_tier1(
+    paths: EnvPaths,
+    cfg: dict[str, Any],
+    port: int,
+    prompt: str,
+    *,
+    model_override: str | None,
+    engine_override: str | None,
+    system_prompt: str,
+    max_tokens: int,
+    temperature: float,
+) -> tuple[bool, str, str, dict[str, Any]]:
+    model = get_model_path(paths, cfg, model_override=model_override)
+    engine_name, binary, hw = select_tier1_runtime(paths, cfg, model, engine_override=engine_override)
+    mem_budget_mb = int(cfg.get("mem_budget_mb", 160))
+    base_info = {
+        "engine": engine_name,
+        "binary_installed": bool(binary),
+        "model_installed": model.is_file(),
+        "port": port,
+        "model_path": str(model),
+        "hardware": hw,
+    }
+
+    if not http_health(port, timeout=0.8):
+        if not binary or not model.is_file():
+            missing = []
+            if not binary:
+                missing.append("kora-cheetah" if engine_name == "cheetah" else "llama-server")
+            if not model.is_file():
+                missing.append(str(model))
+            return False, "unavailable", f"SLM unavailable: missing {', '.join(missing)}", base_info
+
+        proc: subprocess.Popen[bytes] | None = None
+        if not try_start_systemd_unit(paths, port):
+            proc = spawn_tier1_server(engine_name, binary, model, port, mem_budget_mb=mem_budget_mb)
+            ensure_watchdog()
+        if not wait_until_ready(port, proc):
+            stop_server()
+            return False, "startup_failed", f"{engine_name} failed to become ready in time", base_info
+
+    touch_activity()
+    chat_url = f"http://{HOST}:{port}/v1/chat/completions"
+    model_id = model_override or str(cfg.get("tier1_model") or model.stem)
+    status, body = post_openai_json(chat_url, {
+        "model": model_id,
+        "messages": [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": prompt},
+        ],
+        "max_tokens": max_tokens,
+        "temperature": temperature,
+    })
+
+    if status == 404:
+        status, body = post_openai_json(f"http://{HOST}:{port}/completion", {
+            "prompt": prompt,
+            "n_predict": max_tokens,
+            "temperature": temperature,
+        })
+
+    touch_activity()
+    if status != 200:
+        detail = f"HTTP {status}" if status else str(body.get("error", "connection error"))
+        return False, "request_failed", f"{engine_name} request failed ({detail})", base_info
+
+    reply = extract_chat_reply(body)
+    return True, reply, str(model), base_info
+
+
+def query_tier2(
+    cfg: dict[str, Any],
+    prompt: str,
+    *,
+    model_override: str | None,
+    system_prompt: str,
+    max_tokens: int,
+    temperature: float,
+    text_mode: bool,
+) -> int:
+    tier2_url = str(cfg.get("tier2_url") or "").strip()
+    if not tier2_url:
+        return emit_error("tier2_unconfigured", "Tier 2 cloud endpoint is not configured", text_mode)
+
+    try:
+        endpoint = build_chat_endpoint(tier2_url)
+    except ValueError as exc:
+        return emit_error("invalid_tier2_url", str(exc), text_mode)
+
+    model_name = model_override or str(cfg.get("tier2_model") or "gpt-4o-mini").strip()
+    status, body = post_openai_json(
+        endpoint,
+        {
+            "model": model_name,
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": prompt},
+            ],
+            "max_tokens": max_tokens,
+            "temperature": temperature,
+        },
+        api_key=str(cfg.get("tier2_key") or ""),
+        timeout=45.0,
+    )
+    if status != 200:
+        detail = f"HTTP {status}: {body.get('error')}" if status else str(body.get("error", "connection error"))
+        return emit_error("tier2_failed", f"Tier 2 request failed ({detail})", text_mode, {"tier": 2, "status": status})
+
+    reply = extract_chat_reply(body)
+    return emit_success(reply, text_mode, tier=2, model=model_name, extra={"url": endpoint})
+
+
+def cmd_query(
+    prompt: str,
+    *,
+    text_mode: bool,
+    tier: str,
+    model_override: str | None,
+    engine_override: str | None,
+    system_prompt: str,
+    max_tokens: int,
+    temperature: float,
+) -> int:
+    if not prompt.strip():
+        return emit_error("empty_query", "Query text cannot be empty", text_mode)
+
+    paths = resolve_env_paths()
+    cfg = load_ai_config(paths)
+    port = get_port(cfg)
+    privacy_enabled = is_privacy_enabled(paths)
+    tier2_url = str(cfg.get("tier2_url") or "").strip()
+
+    if tier == "2":
+        if privacy_enabled:
+            return emit_error(
+                "privacy_blocked",
+                "Privacy mode is enabled: Tier 2 cloud inference is hard-blocked",
+                text_mode,
+                {"privacy_enabled": True, "cloud_blocked": True, "tier2_configured": bool(tier2_url)},
+            )
+        return query_tier2(
+            cfg,
+            prompt,
+            model_override=model_override,
+            system_prompt=system_prompt,
+            max_tokens=max_tokens,
+            temperature=temperature,
+            text_mode=text_mode,
+        )
+
+    ok, result, model_str, info = query_tier1(
+        paths,
+        cfg,
+        port,
+        prompt,
+        model_override=model_override,
+        engine_override=engine_override,
+        system_prompt=system_prompt,
+        max_tokens=max_tokens,
+        temperature=temperature,
+    )
+    if ok:
+        return emit_success(result, text_mode, tier=1, model=model_str, extra={"port": port, "engine": info["engine"]})
+
+    err_code = result
+    err_msg = model_str
+    if tier == "auto":
+        if privacy_enabled:
+            return emit_error(
+                "privacy_blocked",
+                "Privacy mode is enabled: Tier 2 cloud inference is hard-blocked and local Tier 1 SLM is unavailable",
+                text_mode,
+                {
+                    "privacy_enabled": True,
+                    "cloud_blocked": True,
+                    "tier2_configured": bool(tier2_url),
+                    "binary_installed": info["binary_installed"],
+                    "model_installed": info["model_installed"],
+                },
+            )
+        if tier2_url:
+            return query_tier2(
+                cfg,
+                prompt,
+                model_override=model_override,
+                system_prompt=system_prompt,
+                max_tokens=max_tokens,
+                temperature=temperature,
+                text_mode=text_mode,
+            )
+
+    return emit_error(
+        err_code,
+        err_msg,
+        text_mode,
+        {"binary_installed": info["binary_installed"], "model_installed": info["model_installed"]},
+    )
+
+
+def cmd_status() -> int:
+    paths = resolve_env_paths()
+    cfg = load_ai_config(paths)
+    port = get_port(cfg)
+    idle_ttl = get_idle_ttl(cfg)
+    privacy_enabled = is_privacy_enabled(paths)
+    tier2_url = str(cfg.get("tier2_url") or "").strip()
+
+    pid_file, _, _, _ = get_paths()
+    model = get_model_path(paths, cfg)
+    engine_name, binary, hw = select_tier1_runtime(paths, cfg, model)
+    cheetah_bin = find_cheetah_server(paths.is_test)
+    llama_bin = find_llama_server()
+    pid = read_pid(pid_file)
+    healthy = http_health(port, timeout=0.8)
+    running = bool(healthy or pid)
+    last_act = read_activity()
+    idle_sec = round(max(0.0, time.time() - last_act), 1) if (running and last_act) else None
+    print(json.dumps({
+        "running": running,
+        "ready": bool(healthy),
+        "engine": str(cfg.get("engine") or "auto"),
+        "selected_engine": engine_name,
+        "mem_budget_mb": int(cfg.get("mem_budget_mb", 160)),
+        "binary": binary,
+        "binary_installed": bool(binary),
+        "cheetah_installed": bool(cheetah_bin),
+        "llama_installed": bool(llama_bin),
+        "hardware": hw,
+        "model": str(model),
+        "model_installed": model.is_file(),
+        "port": port,
+        "pid": pid,
+        "idle_ttl": idle_ttl,
+        "idle_seconds": idle_sec,
+        "privacy_enabled": privacy_enabled,
+        "cloud_blocked": privacy_enabled,
+        "tier1_url": f"http://{HOST}:{port}",
+        "tier2_configured": bool(tier2_url),
+        "tier2_url": tier2_url,
+        "tier2_model": str(cfg.get("tier2_model") or ""),
+        "tier2_active": bool(tier2_url) and not privacy_enabled,
+    }, ensure_ascii=False))
+    return 0
+
+
+def cmd_stop() -> int:
+    stopped = stop_server(stop_watchdog=True)
+    print(json.dumps({"ok": True, "stopped": stopped}))
+    return 0
+
+
+def cmd_watchdog() -> int:
+    paths = resolve_env_paths()
+    cfg = load_ai_config(paths)
+    port = get_port(cfg)
+    idle_ttl = get_idle_ttl(cfg)
+    pid_file, wd_pid_file, _, _ = get_paths()
+    wd_pid_file.write_text(str(os.getpid()), encoding="utf-8")
+    poll = min(5.0, max(0.2, idle_ttl / 4.0))
+    try:
+        while True:
+            time.sleep(poll)
+            pid = read_pid(pid_file)
+            if not pid and not http_health(port, timeout=0.8):
+                break
+            last_act = read_activity()
+            if last_act is None or (time.time() - last_act) >= idle_ttl:
+                stop_server(stop_watchdog=False)
+                break
+    finally:
+        safe_unlink(wd_pid_file)
+    return 0
+
+
+def cmd_serve(engine_override: str | None = None) -> int:
+    paths = resolve_env_paths()
+    cfg = load_ai_config(paths)
+    port = get_port(cfg)
+    idle_ttl = get_idle_ttl(cfg)
+    model = get_model_path(paths, cfg)
+    engine_name, binary, _ = select_tier1_runtime(paths, cfg, model, engine_override=engine_override)
+    if not binary or not model.is_file():
+        print(json.dumps({
+            "ok": False,
+            "error": "unavailable",
+            "message": f"{engine_name} binary or model not installed; exiting cleanly",
+        }))
+        return 0
+
+    proc = spawn_tier1_server(engine_name, binary, model, port, mem_budget_mb=int(cfg.get("mem_budget_mb", 160)))
+    pid_file, _, activity_file, _ = get_paths()
+    stop_requested = False
+    poll = min(5.0, max(0.2, idle_ttl / 4.0))
+
+    def handle_sig(_signum: int, _frame: Any) -> None:
+        nonlocal stop_requested
+        stop_requested = True
+
+    signal.signal(signal.SIGTERM, handle_sig)
+    signal.signal(signal.SIGINT, handle_sig)
+
+    try:
+        while not stop_requested:
+            if proc.poll() is not None:
+                break
+            last_act = read_activity()
+            if last_act is not None and (time.time() - last_act) >= idle_ttl:
+                break
+            time.sleep(poll)
+    finally:
+        if proc.poll() is None:
+            terminate_pid(proc.pid)
+        safe_unlink(pid_file)
+        safe_unlink(activity_file)
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Kora OS local SLM + Tier 2 controller")
+    sub = parser.add_subparsers(dest="cmd")
+
+    q_p = sub.add_parser("query", help="Query Tier 1 local SLM (with optional Tier 2 fallback)")
+    q_p.add_argument("--text", action="store_true", help="Output plain text instead of JSON")
+    q_p.add_argument("--tier", choices=("auto", "1", "2"), default="auto", help="Routing tier")
+    q_p.add_argument("--engine", choices=("auto", "cheetah", "llamacpp"), default=None, help="Tier 1 local engine")
+    q_p.add_argument("--model", default=None, help="Override model ID or path")
+    q_p.add_argument("--system", default=DEFAULT_SYSTEM_PROMPT, help="System prompt")
+    q_p.add_argument("--max-tokens", type=int, default=256, help="Max completion tokens")
+    q_p.add_argument("--temperature", type=float, default=0.2, help="Sampling temperature")
+    q_p.add_argument("prompt", nargs="+", help="Prompt text")
+
+    sub.add_parser("status", help="Show SLM status as JSON")
+    sub.add_parser("stop", help="Stop running Tier 1 server")
+    sv_p = sub.add_parser("serve", help="Run Tier 1 server with idle auto-shutdown")
+    sv_p.add_argument("--engine", choices=("auto", "cheetah", "llamacpp"), default=None, help="Tier 1 local engine")
+    sub.add_parser("_watchdog", help=argparse.SUPPRESS)
+
+    args = parser.parse_args()
+    if args.cmd == "query":
+        return cmd_query(
+            " ".join(args.prompt),
+            text_mode=args.text,
+            tier=args.tier,
+            model_override=args.model,
+            engine_override=args.engine,
+            system_prompt=args.system,
+            max_tokens=args.max_tokens,
+            temperature=args.temperature,
+        )
+    if args.cmd == "status":
+        return cmd_status()
+    if args.cmd == "stop":
+        return cmd_stop()
+    if args.cmd == "serve":
+        return cmd_serve(engine_override=args.engine)
+    if args.cmd == "_watchdog":
+        return cmd_watchdog()
+
+    parser.print_help()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

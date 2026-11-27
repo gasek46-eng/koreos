@@ -1,0 +1,15 @@
+[Unit]
+Description=Kora Zero-Side-Effect Local SLM/14B Server (Kora-Cheetah / llama.cpp)
+StopWhenUnneeded=true
+
+[Service]
+Type=simple
+Slice=kora-agents.slice
+MemoryMax=350M
+Nice=15
+CPUSchedulingPolicy=idle
+IOSchedulingClass=idle
+IOWeight=10
+ExecStart=/usr/local/bin/kora-slm-ctl serve
+ExecStop=/usr/local/bin/kora-slm-ctl stop
+Restart=no

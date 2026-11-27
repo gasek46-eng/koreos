@@ -1,0 +1,59 @@
+{
+  "name": "kora-ru-module",
+  "version": "0.4.0",
+  "description": "On-demand Russian cryptographic and Gosuslugi ecosystem module for Kora OS (0 MB RAM when disabled)",
+  "default_enabled": false,
+  "flag_file": "~/.config/kora/ru-module.enabled",
+  "services": [
+    "pcscd.socket"
+  ],
+  "udev_rule": "/usr/share/kora/ru-module/99-kora-crypto-tokens.rules",
+  "udev_symlink": "/etc/udev/rules.d/99-kora-crypto-tokens.rules",
+  "supported_tokens": [
+    {
+      "vendor_id": "0a89",
+      "name": "Aktiv Rutoken",
+      "models": ["Rutoken S", "Rutoken ECP", "Rutoken ECP 2.0", "Rutoken ECP 3.0", "Rutoken Lite"]
+    },
+    {
+      "vendor_id": "24dc",
+      "name": "Aladdin R.D. JaCarta",
+      "models": ["JaCarta PKI", "JaCarta-2 GOST", "JaCarta LT"]
+    },
+    {
+      "vendor_id": "0529",
+      "name": "SafeNet / Aladdin eToken",
+      "models": ["eToken PRO", "eToken Java"]
+    }
+  ],
+  "certs": {
+    "dir": "/usr/local/share/ca-certificates/gosuslugi",
+    "sync_script": "/usr/share/kora/ru-module/ru-certs-sync.sh",
+    "urls": {
+      "root_ca": "https://gu-st.ru/content/lending/russian_trusted_root_ca_pem.crt",
+      "sub_ca": "https://gu-st.ru/content/lending/russian_trusted_sub_ca_pem.crt"
+    }
+  },
+  "stack": {
+    "chromium_gost": {
+      "repo": "deemru/chromium-gost",
+      "binary": "chromium-gost",
+      "url": "https://lk.gosuslugi.ru"
+    },
+    "ifcplugin": {
+      "package": "ifcplugin",
+      "url": "https://ds-plugin.gosuslugi.ru/plugin/upload/assets/distrib/IFCPlugin-x86_64.deb"
+    },
+    "cryptopro": {
+      "product": "CryptoPro CSP 5.0 R3",
+      "binary": "/opt/cprocsp/bin/amd64/csptest",
+      "download_page": "https://cryptopro.ru/products/csp/downloads"
+    }
+  },
+  "dock": {
+    "module_id": "image#gosuslugi",
+    "insert_before": "image#settings",
+    "icon": "/usr/share/kora/icons/gosuslugi.svg",
+    "on_click": "kora-gosuslugi"
+  }
+}

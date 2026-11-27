@@ -1,0 +1,13 @@
+[Unit]
+Description=Kora AI Agent Bus Daemon
+After=graphical-session.target
+
+[Service]
+Type=simple
+Slice=kora-agents.slice
+ExecStart=/usr/local/bin/kora-agentd
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target

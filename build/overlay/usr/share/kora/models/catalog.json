@@ -1,0 +1,100 @@
+[
+  {
+    "id": "qwen2.5-0.5b-q4",
+    "name": "Qwen2.5 0.5B Instruct (Q4_K_M)",
+    "kind": "slm",
+    "engine": "auto",
+    "filename": "qwen2.5-0.5b-q4.gguf",
+    "url": "https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/qwen2.5-0.5b-instruct-q4_k_m.gguf",
+    "size_mb": 491,
+    "sha256": ""
+  },
+  {
+    "id": "qwen2.5-coder-0.5b-q4",
+    "name": "Qwen2.5-Coder 0.5B Instruct (Q4_K_M)",
+    "kind": "slm",
+    "engine": "auto",
+    "filename": "qwen2.5-coder-0.5b-q4.gguf",
+    "url": "https://huggingface.co/Qwen/Qwen2.5-Coder-0.5B-Instruct-GGUF/resolve/main/qwen2.5-coder-0.5b-instruct-q4_k_m.gguf",
+    "size_mb": 491,
+    "sha256": ""
+  },
+  {
+    "id": "qwen3.5-0.8b",
+    "name": "Qwen3.5 0.8B Hybrid (Gated DeltaNet · ~480MB диск · ~195MB RAM)",
+    "kind": "slm",
+    "engine": "cheetah",
+    "filename": "qwen3.5-0.8b.kora4",
+    "url": "https://huggingface.co/Qwen/Qwen3.5-0.8B/resolve/main/model.safetensors",
+    "size_mb": 480,
+    "sha256": ""
+  },
+  {
+    "id": "qwen3.5-2b",
+    "name": "Qwen3.5 2B Hybrid (Gated DeltaNet · ~1.1GB диск · ~215MB RAM)",
+    "kind": "slm",
+    "engine": "cheetah",
+    "filename": "qwen3.5-2b.kora4",
+    "url": "https://huggingface.co/Qwen/Qwen3.5-2B/resolve/main/model.safetensors",
+    "size_mb": 1120,
+    "sha256": ""
+  },
+  {
+    "id": "qwen3.5-4b",
+    "name": "Qwen3.5 4B Hybrid (Gated DeltaNet · ~2.2GB диск · ~235MB RAM)",
+    "kind": "slm",
+    "engine": "cheetah",
+    "filename": "qwen3.5-4b.kora4",
+    "url": "https://huggingface.co/Qwen/Qwen3.5-4B/resolve/main/model.safetensors",
+    "size_mb": 2250,
+    "sha256": ""
+  },
+  {
+    "id": "qwen3.5-35b-a3b",
+    "name": "Qwen3.5 35B-A3B Hybrid MoE (3B активных · O_DIRECT SSD · ~260MB RAM)",
+    "kind": "slm",
+    "engine": "cheetah",
+    "filename": "qwen3.5-35b-a3b.kora4",
+    "url": "https://huggingface.co/Qwen/Qwen3.5-35B-A3B/resolve/main/model-00001-of-00015.safetensors",
+    "size_mb": 18400,
+    "sha256": ""
+  },
+  {
+    "id": "qwen3.8-27b",
+    "name": "Qwen3.8 27B (reasoning_effort · O_DIRECT SSD · ~14.2GB диск · ~270MB RAM)",
+    "kind": "slm",
+    "engine": "cheetah",
+    "filename": "qwen3.8-27b.kora4",
+    "url": "https://huggingface.co/Qwen/Qwen3.8-27B/resolve/main/model-00001-of-00012.safetensors",
+    "size_mb": 14200,
+    "sha256": ""
+  },
+  {
+    "id": "qwen3.8-flash-next",
+    "name": "Qwen3.8-Flash-Next 125B-A6B MoE (6B активных · QSA + Gated Residual · ~290MB RAM)",
+    "kind": "slm",
+    "engine": "cheetah",
+    "filename": "qwen3.8-flash-next.kora4",
+    "url": "https://huggingface.co/Qwen/Qwen3.8-Flash-Next/resolve/main/model-00001-of-00032.safetensors",
+    "size_mb": 64000,
+    "sha256": ""
+  },
+  {
+    "id": "whisper-tiny-q4",
+    "name": "Whisper Tiny (Quantized)",
+    "kind": "voice",
+    "filename": "whisper-tiny-q4.bin",
+    "url": "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-tiny-q5_1.bin",
+    "size_mb": 32,
+    "sha256": ""
+  },
+  {
+    "id": "bge-micro-v2-onnx",
+    "name": "BGE Micro v2 (Quantized ONNX)",
+    "kind": "embed",
+    "filename": "bge-micro-v2.onnx",
+    "url": "https://huggingface.co/SmartComponents/bge-micro-v2/resolve/main/onnx/model_quantized.onnx",
+    "size_mb": 18,
+    "sha256": ""
+  }
+]

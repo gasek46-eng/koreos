@@ -1,7 +1,24 @@
-*{font-family:Inter,sans-serif;font-size:13px;color:#eeeeee}
-window#waybar{background:rgba(30,30,46,.78)}
+*{font-family:Inter,"Material Design Icons","Noto Sans",sans-serif;font-size:13px;color:#eeeeee;border:none;min-height:0}
+window#waybar{background:rgba(22,20,40,.78)}
 window#waybar.dock{background:transparent}
 .dock .modules-center{background:rgba(255,255,255,.15);border-radius:18px;padding:2px 8px;border:1px solid rgba(255,255,255,.18)}
 .dock image{padding:4px 8px 8px 8px;border-radius:12px;transition:all 150ms ease}
 .dock image:hover{padding:0 8px 12px 8px;background:rgba(255,255,255,.18)}
-#network,#pulseaudio,#battery,#backlight,#tray,#custom-settings{padding:0 8px}
+#image-gosuslugi:hover,.dock image.gosuslugi:hover{background:rgba(56,189,248,.28);box-shadow:0 0 6px rgba(56,189,248,.45)}
+#language,#network,#pulseaudio,#backlight,#battery,#custom-voice,#custom-privacy,#custom-ai,#custom-settings,#custom-clock{padding:0 8px}
+@keyframes kora-ai-pulse{0%{color:#7c5cff}50%{color:#38bdf8}100%{color:#7c5cff}}
+@keyframes kora-voice-pulse{0%{color:#ff5f57}50%{color:#ff9f43}100%{color:#ff5f57}}
+#custom-ai{font-weight:600;border-radius:8px;transition:all 200ms ease}
+#custom-ai.active{color:#7c5cff;animation:kora-ai-pulse 2.4s ease-in-out infinite}
+#custom-ai.idle{color:rgba(238,238,246,.55)}
+#custom-ai:hover{background:rgba(124,92,255,.22);color:#ffffff}
+#custom-voice{font-weight:600;border-radius:8px;transition:all 200ms ease}
+#custom-voice.idle{color:rgba(238,238,246,.72)}
+#custom-voice.recording{color:#ff5f57;background:rgba(255,95,87,.18);animation:kora-voice-pulse 1.2s ease-in-out infinite}
+#custom-voice.muted{color:rgba(238,238,246,.42)}
+#custom-voice:hover{background:rgba(124,92,255,.22);color:#ffffff}
+#custom-privacy{font-weight:600;border-radius:8px;transition:all 200ms ease}
+#custom-privacy.inactive{padding:0;margin:0}
+#custom-privacy.active{color:#34d399;background:rgba(16,185,129,.18)}
+#custom-privacy:hover{background:rgba(16,185,129,.26);color:#ffffff}
+tooltip{background:#1c1a30;border-radius:10px}

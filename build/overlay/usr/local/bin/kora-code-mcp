@@ -1,0 +1,766 @@
+#!/usr/bin/env python3
+"""Kora Code MCP — local JSON-RPC 2.0 Model Context Protocol server.
+
+Transports:
+  - stdio (default; supports newline-delimited JSON and Content-Length framing)
+  - --socket <path> (UNIX domain stream socket)
+  - --self-test (exercises initialize, tools/list, tools/call and exits 0)
+"""
+
+from __future__ import annotations
+
+import argparse
+import ast
+import difflib
+import json
+import os
+import re
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+from pathlib import Path
+from typing import Any, BinaryIO
+
+PROTOCOL_VERSION = "2024-11-05"
+SERVER_NAME = "kora-code-mcp"
+SERVER_VERSION = "0.5.0"
+DEFAULT_MAX_BYTES = 262144
+DEFAULT_SLM_TIMEOUT = 30.0
+
+TOOL_DEFINITIONS: list[dict[str, Any]] = [
+    {
+        "name": "read_file",
+        "description": "Read UTF-8 text contents of a local file, optionally bounded by line range.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "File path to read"},
+                "start_line": {"type": "integer", "minimum": 1, "description": "1-based start line"},
+                "end_line": {"type": "integer", "minimum": 1, "description": "1-based inclusive end line"},
+                "max_bytes": {"type": "integer", "minimum": 1, "description": "Maximum bytes to read"},
+            },
+            "required": ["path"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "propose_diff",
+        "description": "Propose a unified diff for a file or code snippet given an instruction (or new_content).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "instruction": {"type": "string", "description": "Edit instruction"},
+                "path": {"type": "string", "description": "Optional file path"},
+                "code": {"type": "string", "description": "Optional original code text"},
+                "content": {"type": "string", "description": "Alias for original code text"},
+                "new_content": {"type": "string", "description": "Optional explicit target content"},
+            },
+            "required": ["instruction"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "complete_code",
+        "description": "Complete code at cursor using kora-slm-ctl with graceful offline fallback.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "prefix": {"type": "string", "description": "Code before cursor"},
+                "code": {"type": "string", "description": "Alias for prefix"},
+                "suffix": {"type": "string", "description": "Optional code after cursor"},
+                "language": {"type": "string", "description": "Optional language name"},
+                "path": {"type": "string", "description": "Optional file path"},
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "explain_code",
+        "description": "Explain a file or code snippet via kora-slm-ctl with static fallback.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "code": {"type": "string", "description": "Code snippet to explain"},
+                "content": {"type": "string", "description": "Alias for code"},
+                "path": {"type": "string", "description": "Optional file path"},
+                "question": {"type": "string", "description": "Optional specific question"},
+            },
+            "additionalProperties": False,
+        },
+    },
+]
+
+
+def _find_slm_ctl() -> str | None:
+    override = os.environ.get("KORA_SLM_CTL", "").strip()
+    if override:
+        return override if os.path.isfile(override) and os.access(override, os.X_OK) else None
+    found = shutil.which("kora-slm-ctl")
+    if found:
+        return found
+    for cand in ("/usr/local/bin/kora-slm-ctl", "/usr/bin/kora-slm-ctl"):
+        if os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    return None
+
+
+def query_slm(prompt: str, timeout: float | None = None) -> tuple[bool, str, str]:
+    """Route inference to `kora-slm-ctl query --text ...`, returning (ok, reply, reason)."""
+    slm_ctl = _find_slm_ctl()
+    if not slm_ctl:
+        return False, "", "kora-slm-ctl binary not found"
+
+    if timeout is None:
+        try:
+            timeout = float(os.environ.get("KORA_MCP_SLM_TIMEOUT", DEFAULT_SLM_TIMEOUT))
+        except ValueError:
+            timeout = DEFAULT_SLM_TIMEOUT
+
+    safe_prompt = prompt.lstrip("-") if prompt.startswith("-") else prompt
+    try:
+        proc = subprocess.run(
+            [slm_ctl, "query", "--text", safe_prompt],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        return False, "", f"kora-slm-ctl timed out after {timeout:.0f}s"
+    except OSError as exc:
+        return False, "", f"failed to invoke kora-slm-ctl: {exc}"
+
+    out = (proc.stdout or "").strip()
+    err = (proc.stderr or "").strip()
+    if proc.returncode == 0 and out:
+        return True, out, "ok"
+
+    reason = err or out or f"kora-slm-ctl exited with code {proc.returncode}"
+    return False, "", reason
+
+
+def _tool_result(text: str, structured: dict[str, Any] | None = None, *, is_error: bool = False) -> dict[str, Any]:
+    res: dict[str, Any] = {
+        "content": [{"type": "text", "text": text}],
+        "isError": is_error,
+    }
+    if structured is not None:
+        res["structuredContent"] = structured
+    return res
+
+
+def _read_text_source(path_str: str | None, max_bytes: int = DEFAULT_MAX_BYTES) -> tuple[Path, str]:
+    if not path_str:
+        raise ValueError("Missing 'path' argument")
+    p = Path(path_str).expanduser()
+    if not p.exists():
+        raise FileNotFoundError(f"File not found: {p}")
+    if p.is_dir():
+        raise IsADirectoryError(f"Path is a directory: {p}")
+    raw = p.read_bytes()
+    if len(raw) > max_bytes:
+        raw = raw[:max_bytes]
+    return p, raw.decode("utf-8", errors="replace")
+
+
+def _strip_fences(text: str) -> str:
+    stripped = text.strip()
+    m = re.match(r"^```[a-zA-Z0-9_+-]*\n(.*?)\n```$", stripped, re.DOTALL)
+    if m:
+        return m.group(1)
+    if stripped.startswith("```") and stripped.endswith("```"):
+        lines = stripped.splitlines()
+        if len(lines) >= 2:
+            return "\n".join(lines[1:-1])
+    return text
+
+
+def _extract_unified_diff(text: str) -> str | None:
+    lines = text.splitlines()
+    for idx, line in enumerate(lines):
+        if line.startswith("--- ") and idx + 1 < len(lines) and lines[idx + 1].startswith("+++ "):
+            diff_lines = []
+            for tail in lines[idx:]:
+                if tail.strip() == "```":
+                    break
+                diff_lines.append(tail)
+            candidate = "\n".join(diff_lines).rstrip() + "\n"
+            if "@@ " in candidate:
+                return candidate
+    return None
+
+
+def _build_unified_diff(old_text: str, new_text: str, label: str) -> str:
+    old_lines = old_text.splitlines(keepends=True)
+    new_lines = new_text.splitlines(keepends=True)
+    if old_lines and not old_lines[-1].endswith("\n"):
+        old_lines[-1] += "\n"
+    if new_lines and not new_lines[-1].endswith("\n"):
+        new_lines[-1] += "\n"
+    return "".join(
+        difflib.unified_diff(
+            old_lines,
+            new_lines,
+            fromfile=f"a/{label}",
+            tofile=f"b/{label}",
+        )
+    )
+
+
+def _guess_language(path: str | None, code: str) -> str:
+    if path:
+        ext = Path(path).suffix.lower()
+        mapping = {
+            ".py": "Python",
+            ".sh": "Shell",
+            ".bash": "Bash",
+            ".js": "JavaScript",
+            ".ts": "TypeScript",
+            ".c": "C",
+            ".h": "C/C++ Header",
+            ".cpp": "C++",
+            ".rs": "Rust",
+            ".go": "Go",
+            ".json": "JSON",
+            ".md": "Markdown",
+            ".css": "CSS",
+            ".svg": "SVG",
+            ".xml": "XML",
+        }
+        if ext in mapping:
+            return mapping[ext]
+    if "def " in code or "import " in code:
+        return "Python"
+    if "#!/bin/" in code or "#!/usr/bin/env bash" in code:
+        return "Shell"
+    return "text"
+
+
+def _static_explain_fallback(code: str, path: str | None, reason: str) -> str:
+    lines = code.splitlines()
+    non_empty = sum(1 for ln in lines if ln.strip())
+    lang = _guess_language(path, code)
+    symbols: list[str] = []
+
+    if lang == "Python":
+        try:
+            tree = ast.parse(code)
+            for node in tree.body:
+                if isinstance(node, ast.ClassDef):
+                    symbols.append(f"class {node.name} (L{node.lineno})")
+                elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    symbols.append(f"def {node.name}() (L{node.lineno})")
+        except SyntaxError:
+            pass
+
+    if not symbols:
+        for i, ln in enumerate(lines, 1):
+            m = re.match(r"^\s*(?:def|class|function|fn|func)\s+([A-Za-z_][A-Za-z0-9_]*)", ln)
+            if m:
+                symbols.append(f"{m.group(1)} (L{i})")
+
+    summary = [
+        f"[SLM unavailable: {reason}]",
+        f"Static summary ({lang}, {len(lines)} lines, {non_empty} non-empty):",
+    ]
+    if path:
+        summary.append(f"- File: {path}")
+    if symbols:
+        summary.append("- Top-level definitions: " + ", ".join(symbols[:15]))
+    else:
+        summary.append("- No top-level function/class definitions detected.")
+    summary.append("Install a local SLM model via `kora-models install qwen2.5-coder-0.5b-q4` for AI explanations.")
+    return "\n".join(summary)
+
+
+def tool_read_file(args: dict[str, Any]) -> dict[str, Any]:
+    path_str = args.get("path")
+    if not isinstance(path_str, str) or not path_str.strip():
+        return _tool_result("Invalid 'path': expected non-empty string", is_error=True)
+
+    max_bytes = args.get("max_bytes", DEFAULT_MAX_BYTES)
+    if not isinstance(max_bytes, int) or max_bytes <= 0:
+        return _tool_result("Invalid 'max_bytes': expected positive integer", is_error=True)
+
+    start_line = args.get("start_line")
+    end_line = args.get("end_line")
+    if start_line is not None and (not isinstance(start_line, int) or start_line < 1):
+        return _tool_result("Invalid 'start_line': expected integer >= 1", is_error=True)
+    if end_line is not None and (not isinstance(end_line, int) or end_line < 1):
+        return _tool_result("Invalid 'end_line': expected integer >= 1", is_error=True)
+    if start_line is not None and end_line is not None and end_line < start_line:
+        return _tool_result("Invalid line range: end_line < start_line", is_error=True)
+
+    try:
+        resolved, text = _read_text_source(path_str, max_bytes=max_bytes)
+    except OSError as exc:
+        return _tool_result(str(exc), is_error=True)
+
+    all_lines = text.splitlines(keepends=True)
+    total_lines = len(all_lines)
+    if start_line is not None or end_line is not None:
+        s_idx = (start_line - 1) if start_line is not None else 0
+        e_idx = end_line if end_line is not None else total_lines
+        selected = "".join(all_lines[s_idx:e_idx])
+    else:
+        selected = text
+
+    return _tool_result(
+        selected,
+        {
+            "path": str(resolved),
+            "total_lines": total_lines,
+            "bytes": len(selected.encode("utf-8")),
+        },
+    )
+
+
+def _resolve_code_arg(args: dict[str, Any]) -> tuple[str | None, str | None]:
+    code = args.get("code")
+    if code is None:
+        code = args.get("content")
+    path_str = args.get("path")
+    if code is None and isinstance(path_str, str) and path_str.strip():
+        resolved, text = _read_text_source(path_str)
+        return str(resolved), text
+    return (str(path_str) if isinstance(path_str, str) else None), (str(code) if code is not None else None)
+
+
+def tool_propose_diff(args: dict[str, Any]) -> dict[str, Any]:
+    instruction = str(args.get("instruction") or "").strip()
+    if not instruction:
+        return _tool_result("Invalid 'instruction': expected non-empty string", is_error=True)
+
+    try:
+        path_str, original = _resolve_code_arg(args)
+    except OSError as exc:
+        return _tool_result(str(exc), is_error=True)
+
+    if original is None:
+        return _tool_result("Provide either 'code'/'content' or a readable 'path'", is_error=True)
+
+    label = os.path.basename(path_str) if path_str else "untitled"
+    explicit_new = args.get("new_content")
+    if isinstance(explicit_new, str):
+        diff = _build_unified_diff(original, explicit_new, label)
+        text_out = diff or "(no changes)"
+        return _tool_result(
+            text_out,
+            {"diff": diff, "new_content": explicit_new, "slm_used": False, "fallback": False},
+        )
+
+    prompt = (
+        f"Task: Edit the file `{label}` according to the instruction below.\n"
+        f"Instruction: {instruction}\n"
+        "Return ONLY the complete updated file content inside a single fenced code block, "
+        "or a unified diff.\n\n"
+        f"Original `{label}`:\n```\n{original[:6000]}\n```"
+    )
+    ok, reply, reason = query_slm(prompt)
+    if not ok:
+        msg = (
+            f"[SLM unavailable: {reason}]\n"
+            f"Cannot generate automated diff for `{label}` without a running SLM.\n"
+            "Install a local model (`kora-models install qwen2.5-coder-0.5b-q4`) "
+            "or configure Tier 2 in Kora Settings -> AI & Privacy."
+        )
+        return _tool_result(
+            msg,
+            {"diff": "", "slm_used": False, "fallback": True, "reason": reason},
+        )
+
+    diff = _extract_unified_diff(reply)
+    if diff:
+        return _tool_result(
+            diff,
+            {"diff": diff, "slm_used": True, "fallback": False},
+        )
+
+    updated = _strip_fences(reply)
+    if original.endswith("\n") and not updated.endswith("\n"):
+        updated += "\n"
+    diff = _build_unified_diff(original, updated, label)
+    if not diff:
+        return _tool_result(
+            f"(no changes proposed)\n{reply}",
+            {"diff": "", "new_content": updated, "slm_used": True, "fallback": False},
+        )
+    return _tool_result(
+        diff,
+        {"diff": diff, "new_content": updated, "slm_used": True, "fallback": False},
+    )
+
+
+def tool_complete_code(args: dict[str, Any]) -> dict[str, Any]:
+    prefix = args.get("prefix")
+    if prefix is None:
+        prefix = args.get("code")
+    suffix = str(args.get("suffix") or "")
+    path_str = args.get("path") if isinstance(args.get("path"), str) else None
+
+    if prefix is None and path_str:
+        try:
+            resolved, prefix = _read_text_source(path_str)
+            path_str = str(resolved)
+        except OSError as exc:
+            return _tool_result(str(exc), is_error=True)
+
+    prefix_str = str(prefix or "")
+    if not prefix_str and not suffix:
+        return _tool_result("Provide 'prefix'/'code' or 'path'", is_error=True)
+
+    lang = str(args.get("language") or _guess_language(path_str, prefix_str))
+    prompt = (
+        f"Task: Complete the following {lang} code at <CURSOR>. "
+        "Output ONLY the code to insert at <CURSOR>, without explanations.\n\n"
+        f"{prefix_str[-3000:]}<CURSOR>{suffix[:1000]}"
+    )
+    ok, reply, reason = query_slm(prompt)
+    if not ok:
+        last_line = prefix_str.splitlines()[-1] if prefix_str.splitlines() else ""
+        indent = re.match(r"^\s*", last_line).group(0) if last_line else ""
+        hint = f"{indent}pass\n" if lang == "Python" and last_line.rstrip().endswith(":") else ""
+        msg = (
+            f"[SLM unavailable: {reason}]\n"
+            + (f"Suggested stub:\n{hint}" if hint else "No local SLM available for completion.")
+        )
+        return _tool_result(
+            msg,
+            {"completion": hint, "slm_used": False, "fallback": True, "reason": reason},
+        )
+
+    completion = _strip_fences(reply)
+    return _tool_result(
+        completion,
+        {"completion": completion, "slm_used": True, "fallback": False},
+    )
+
+
+def tool_explain_code(args: dict[str, Any]) -> dict[str, Any]:
+    try:
+        path_str, code = _resolve_code_arg(args)
+    except OSError as exc:
+        return _tool_result(str(exc), is_error=True)
+
+    if not code:
+        return _tool_result("Provide 'code'/'content' or a non-empty 'path'", is_error=True)
+
+    question = str(args.get("question") or "").strip()
+    lang = _guess_language(path_str, code)
+    q_line = f"Question: {question}\n" if question else ""
+    prompt = (
+        f"Task: Explain this {lang} code concisely (purpose, key functions, potential issues).\n"
+        f"{q_line}\n```\n{code[:6000]}\n```"
+    )
+    ok, reply, reason = query_slm(prompt)
+    if not ok:
+        fallback_txt = _static_explain_fallback(code, path_str, reason)
+        return _tool_result(
+            fallback_txt,
+            {"slm_used": False, "fallback": True, "reason": reason},
+        )
+
+    return _tool_result(reply, {"slm_used": True, "fallback": False})
+
+
+TOOL_HANDLERS = {
+    "read_file": tool_read_file,
+    "propose_diff": tool_propose_diff,
+    "complete_code": tool_complete_code,
+    "explain_code": tool_explain_code,
+}
+
+
+class MCPServer:
+    """Stateless JSON-RPC 2.0 MCP method dispatcher."""
+
+    def handle_request(self, req: Any) -> dict[str, Any] | None:
+        if not isinstance(req, dict):
+            return self._error(None, -32600, "Invalid Request: expected JSON object")
+
+        req_id = req.get("id")
+        is_notification = "id" not in req
+        if req.get("jsonrpc") != "2.0" or not isinstance(req.get("method"), str):
+            if is_notification:
+                return None
+            return self._error(req_id, -32600, "Invalid Request: require jsonrpc='2.0' and string method")
+
+        method = req["method"]
+        params = req.get("params")
+        if params is not None and not isinstance(params, dict):
+            return None if is_notification else self._error(req_id, -32602, "Invalid params: expected object")
+        params = params or {}
+
+        if method in ("notifications/initialized", "initialized", "notifications/cancelled"):
+            return None
+
+        try:
+            if method == "initialize":
+                result = {
+                    "protocolVersion": PROTOCOL_VERSION,
+                    "capabilities": {"tools": {"listChanged": False}},
+                    "serverInfo": {"name": SERVER_NAME, "version": SERVER_VERSION},
+                }
+            elif method == "ping":
+                result = {}
+            elif method == "tools/list":
+                result = {"tools": TOOL_DEFINITIONS}
+            elif method == "tools/call":
+                name = params.get("name")
+                arguments = params.get("arguments") or {}
+                if not isinstance(name, str) or name not in TOOL_HANDLERS:
+                    return None if is_notification else self._error(req_id, -32602, f"Unknown tool: {name!r}")
+                if not isinstance(arguments, dict):
+                    return None if is_notification else self._error(req_id, -32602, "Tool arguments must be an object")
+                result = TOOL_HANDLERS[name](arguments)
+            else:
+                return None if is_notification else self._error(req_id, -32601, f"Method not found: {method}")
+        except Exception as exc:
+            return None if is_notification else self._error(req_id, -32603, f"Internal error: {exc}")
+
+        if is_notification:
+            return None
+        return {"jsonrpc": "2.0", "id": req_id, "result": result}
+
+    @staticmethod
+    def _error(req_id: Any, code: int, message: str) -> dict[str, Any]:
+        return {"jsonrpc": "2.0", "id": req_id, "error": {"code": code, "message": message}}
+
+
+def read_rpc_message(stream: BinaryIO) -> tuple[Any, bool] | None:
+    """Read one JSON-RPC message (newline-delimited OR Content-Length framed).
+
+    Returns (parsed_obj, used_content_length) or None on EOF.
+    """
+    while True:
+        first = stream.readline()
+        if not first:
+            return None
+        stripped = first.strip()
+        if not stripped:
+            continue
+        if stripped.startswith((b"{", b"[")):
+            return json.loads(stripped.decode("utf-8")), False
+
+        headers: dict[str, str] = {}
+        line = first
+        while line and line.strip():
+            decoded = line.decode("ascii", errors="replace")
+            if ":" in decoded:
+                k, v = decoded.split(":", 1)
+                headers[k.strip().lower()] = v.strip()
+            line = stream.readline()
+        length_raw = headers.get("content-length")
+        if length_raw is None:
+            raise ValueError(f"Unsupported framing header: {headers!r}")
+        length = int(length_raw)
+        body = stream.read(length)
+        if len(body) < length:
+            raise EOFError("Truncated Content-Length frame")
+        return json.loads(body.decode("utf-8")), True
+
+
+def write_rpc_message(stream: BinaryIO, payload: dict[str, Any], *, use_content_length: bool = False) -> None:
+    raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    if use_content_length:
+        header = f"Content-Length: {len(raw)}\r\n\r\n".encode("ascii")
+        stream.write(header + raw)
+    else:
+        stream.write(raw + b"\n")
+    stream.flush()
+
+
+def serve_stream(server: MCPServer, reader: BinaryIO, writer: BinaryIO) -> None:
+    while True:
+        try:
+            msg = read_rpc_message(reader)
+        except json.JSONDecodeError as exc:
+            write_rpc_message(writer, server._error(None, -32700, f"Parse error: {exc}"))
+            continue
+        except (ValueError, UnicodeDecodeError, EOFError) as exc:
+            write_rpc_message(writer, server._error(None, -32700, f"Parse error: {exc}"))
+            break
+        if msg is None:
+            break
+        req, framed = msg
+        resp = server.handle_request(req)
+        if resp is not None:
+            write_rpc_message(writer, resp, use_content_length=framed)
+
+
+def serve_unix_socket(server: MCPServer, sock_path: str) -> int:
+    path = Path(sock_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.exists() or path.is_socket():
+        path.unlink()
+
+    stop_event = threading.Event()
+
+    def _on_signal(_signum: int, _frame: Any) -> None:
+        stop_event.set()
+
+    signal.signal(signal.SIGINT, _on_signal)
+    signal.signal(signal.SIGTERM, _on_signal)
+
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    srv.bind(str(path))
+    os.chmod(path, 0o600)
+    srv.listen(16)
+    srv.settimeout(0.5)
+
+    def _client_worker(conn: socket.socket) -> None:
+        try:
+            reader = conn.makefile("rb")
+            writer = conn.makefile("wb")
+            try:
+                serve_stream(server, reader, writer)
+            finally:
+                reader.close()
+                writer.close()
+        finally:
+            conn.close()
+
+    try:
+        while not stop_event.is_set():
+            try:
+                conn, _ = srv.accept()
+            except socket.timeout:
+                continue
+            threading.Thread(target=_client_worker, args=(conn,), daemon=True).start()
+    finally:
+        srv.close()
+        if path.exists():
+            path.unlink()
+    return 0
+
+
+def run_self_test() -> int:
+    """Exercise initialize, tools/list, and tools/call(read_file) over real socketpair JSON-RPC."""
+    sample = "# kora-code-mcp self-test\ndef greet(name: str) -> str:\n    return f'hello {name}'\n"
+    server = MCPServer()
+    tmp_path = None
+    sock_srv, sock_cli = socket.socketpair()
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            prefix="kora_mcp_test_",
+            suffix=".py",
+            dir="/tmp",
+            delete=False,
+        ) as tf:
+            tf.write(sample)
+            tmp_path = tf.name
+
+        srv_r = sock_srv.makefile("rb")
+        srv_w = sock_srv.makefile("wb")
+        worker = threading.Thread(target=serve_stream, args=(server, srv_r, srv_w), daemon=True)
+        worker.start()
+
+        cli_r = sock_cli.makefile("rb")
+        cli_w = sock_cli.makefile("wb")
+
+        # 1. initialize
+        write_rpc_message(cli_w, {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {"protocolVersion": PROTOCOL_VERSION, "clientInfo": {"name": "self-test"}},
+        })
+        init_msg = read_rpc_message(cli_r)
+        assert init_msg is not None, "No response to initialize"
+        init_resp, _ = init_msg
+        assert init_resp.get("id") == 1, f"Unexpected id: {init_resp}"
+        init_res = init_resp.get("result") or {}
+        assert init_res.get("serverInfo", {}).get("name") == SERVER_NAME, f"Bad serverInfo: {init_resp}"
+
+        # 2. notification (expects no reply)
+        write_rpc_message(cli_w, {"jsonrpc": "2.0", "method": "notifications/initialized"})
+
+        # 3. tools/list
+        write_rpc_message(cli_w, {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
+        list_msg = read_rpc_message(cli_r)
+        assert list_msg is not None, "No response to tools/list"
+        list_resp, _ = list_msg
+        assert list_resp.get("id") == 2, f"Expected id=2, got {list_resp}"
+        tool_names = {t["name"] for t in list_resp.get("result", {}).get("tools", [])}
+        expected_tools = {"read_file", "propose_diff", "complete_code", "explain_code"}
+        assert expected_tools.issubset(tool_names), f"Missing tools: {expected_tools - tool_names}"
+
+        # 4. tools/call read_file on /tmp temp file
+        write_rpc_message(cli_w, {
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {"name": "read_file", "arguments": {"path": tmp_path}},
+        })
+        call_msg = read_rpc_message(cli_r)
+        assert call_msg is not None, "No response to tools/call(read_file)"
+        call_resp, _ = call_msg
+        assert call_resp.get("id") == 3, f"Expected id=3, got {call_resp}"
+        call_res = call_resp.get("result") or {}
+        assert call_res.get("isError") is False, f"read_file returned error: {call_resp}"
+        text_content = (call_res.get("content") or [{}])[0].get("text")
+        assert text_content == sample, f"read_file content mismatch: {text_content!r}"
+
+        # 5. tools/call propose_diff (deterministic new_content path, verifies difflib output)
+        updated = sample.replace("hello", "hi")
+        write_rpc_message(cli_w, {
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "propose_diff",
+                "arguments": {"instruction": "greet with hi", "path": tmp_path, "new_content": updated},
+            },
+        })
+        diff_msg = read_rpc_message(cli_r)
+        assert diff_msg is not None, "No response to tools/call(propose_diff)"
+        diff_resp, _ = diff_msg
+        diff_txt = (diff_resp.get("result", {}).get("content") or [{}])[0].get("text", "")
+        assert "@@" in diff_txt and "-    return f'hello {name}'" in diff_txt, f"Unexpected diff: {diff_txt!r}"
+
+        cli_w.close()
+        cli_r.close()
+        sock_cli.close()
+        worker.join(timeout=2.0)
+        srv_r.close()
+        srv_w.close()
+        print(json.dumps({
+            "ok": True,
+            "server": SERVER_NAME,
+            "tools": sorted(tool_names),
+            "read_file_bytes": len(text_content.encode("utf-8")),
+        }))
+        return 0
+    finally:
+        try:
+            sock_srv.close()
+        except OSError:
+            pass
+        if tmp_path and os.path.exists(tmp_path):
+            os.unlink(tmp_path)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Kora Code local JSON-RPC 2.0 MCP server")
+    parser.add_argument("--socket", help="Listen on a UNIX domain socket instead of stdio")
+    parser.add_argument("--self-test", action="store_true", help="Run JSON-RPC MCP self-test and exit")
+    args = parser.parse_args(argv)
+
+    if args.self_test:
+        return run_self_test()
+
+    server = MCPServer()
+    if args.socket:
+        return serve_unix_socket(server, args.socket)
+
+    serve_stream(server, sys.stdin.buffer, sys.stdout.buffer)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

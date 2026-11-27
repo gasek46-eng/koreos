@@ -1,0 +1,250 @@
+#!/usr/bin/env python3
+"""Kora Privacy Mode manager (mic mute, clipboard/cache purge, cloud AI block).
+
+Subcommands: enable, disable, toggle, status, and --waybar flag.
+Supports KORA_TEST_ROOT for isolated lifecycle testing without side effects.
+"""
+
+from __future__ import annotations
+
+import argparse
+import dataclasses
+import json
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+PRIVACY_ICON = "\U000f0483"
+
+
+@dataclasses.dataclass(frozen=True)
+class Paths:
+    """Resolved filesystem paths and test-mode flag."""
+
+    is_test: bool
+    flag_file: Path
+    cache_tmp: Path
+
+
+def resolve_paths() -> Paths:
+    """Resolve privacy flag and temp cache paths, honoring KORA_TEST_ROOT."""
+    raw_root = os.environ.get("KORA_TEST_ROOT", "").strip()
+    if raw_root:
+        root = Path(raw_root)
+        return Paths(
+            is_test=True,
+            flag_file=root / ".config" / "kora" / "privacy.enabled",
+            cache_tmp=root / ".cache" / "kora" / "tmp",
+        )
+    home = Path.home()
+    config_home = Path(os.environ.get("XDG_CONFIG_HOME") or (home / ".config"))
+    cache_home = Path(os.environ.get("XDG_CACHE_HOME") or (home / ".cache"))
+    return Paths(
+        is_test=False,
+        flag_file=config_home / "kora" / "privacy.enabled",
+        cache_tmp=cache_home / "kora" / "tmp",
+    )
+
+
+def find_bin(name: str) -> str | None:
+    """Locate an executable on PATH or standard system bin directories."""
+    found = shutil.which(name)
+    if found:
+        return found
+    for directory in ("/usr/local/bin", "/usr/bin"):
+        candidate = os.path.join(directory, name)
+        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return candidate
+    return None
+
+
+def run_best_effort(cmd: list[str], *, timeout: float = 3.0) -> subprocess.CompletedProcess[str] | None:
+    """Run a command without raising on missing binaries, errors, or timeouts."""
+    try:
+        return subprocess.run(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def set_mic_mute(paths: Paths, mute: bool) -> None:
+    """Mute or unmute the default audio source via wpctl outside test mode."""
+    if paths.is_test:
+        return
+    wpctl = find_bin("wpctl")
+    if wpctl:
+        run_best_effort([wpctl, "set-mute", "@DEFAULT_AUDIO_SOURCE@", "1" if mute else "0"])
+
+
+def is_mic_muted(paths: Paths, enabled: bool) -> bool:
+    """Query default audio source mute state, falling back to enabled state."""
+    if paths.is_test:
+        return enabled
+    wpctl = find_bin("wpctl")
+    if wpctl:
+        res = run_best_effort([wpctl, "get-volume", "@DEFAULT_AUDIO_SOURCE@"], timeout=2.0)
+        if res is not None and res.returncode == 0:
+            return "MUTED" in res.stdout.upper()
+    return enabled
+
+
+def clear_clipboard(paths: Paths) -> None:
+    """Clear the Wayland clipboard when running under an active Wayland session."""
+    if paths.is_test or not os.environ.get("WAYLAND_DISPLAY"):
+        return
+    wl_copy = find_bin("wl-copy")
+    if wl_copy:
+        run_best_effort([wl_copy, "--clear"], timeout=2.0)
+
+
+def safe_unlink(path: Path) -> None:
+    """Unlink a file or symlink without raising on missing or permission errors."""
+    try:
+        path.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def purge_cache_tmp(cache_tmp: Path) -> None:
+    """Remove all files and subdirectories under the Kora temporary cache directory."""
+    if cache_tmp.is_symlink() or cache_tmp.is_file():
+        safe_unlink(cache_tmp)
+        return
+    if not cache_tmp.exists():
+        return
+    for entry in cache_tmp.iterdir():
+        if entry.is_symlink() or not entry.is_dir():
+            safe_unlink(entry)
+        else:
+            shutil.rmtree(entry, ignore_errors=True)
+
+
+def is_cache_clean(cache_tmp: Path) -> bool:
+    """Return True when the temporary cache directory is absent or empty."""
+    if cache_tmp.is_symlink():
+        return False
+    if not cache_tmp.exists():
+        return True
+    if not cache_tmp.is_dir():
+        return False
+    try:
+        return not any(cache_tmp.iterdir())
+    except OSError:
+        return False
+
+
+def notify(paths: Paths, title: str, body: str) -> None:
+    """Send a guarded desktop notification when a display session is active."""
+    if paths.is_test or not (os.environ.get("WAYLAND_DISPLAY") or os.environ.get("DISPLAY")):
+        return
+    ns = find_bin("notify-send")
+    if ns:
+        run_best_effort(
+            [ns, "-u", "normal", "-a", "Kora Privacy", "-i", "security-high-symbolic", title, body],
+            timeout=2.0,
+        )
+
+
+def refresh_waybar(paths: Paths) -> None:
+    """Trigger Waybar reload via SIGUSR2 outside test mode."""
+    if paths.is_test:
+        return
+    pkill = find_bin("pkill")
+    if pkill:
+        # SIGUSR2 reloads Waybar config/modules safely without risking unhandled SIGRTMIN termination.
+        run_best_effort([pkill, "-SIGUSR2", "-x", "waybar"], timeout=2.0)
+
+
+def get_status(paths: Paths) -> dict[str, bool]:
+    """Build current Privacy Mode status payload."""
+    enabled = paths.flag_file.is_file()
+    return {
+        "enabled": enabled,
+        "mic_muted": is_mic_muted(paths, enabled),
+        "cloud_blocked": enabled,
+        "cache_clean": is_cache_clean(paths.cache_tmp),
+    }
+
+
+def get_waybar_payload(paths: Paths) -> dict[str, str]:
+    """Build Waybar custom module JSON payload."""
+    enabled = paths.flag_file.is_file()
+    if enabled:
+        return {
+            "text": PRIVACY_ICON,
+            "tooltip": "Режим приватности включён: микрофон отключён, облачный ИИ заблокирован",
+            "class": "active",
+        }
+    return {
+        "text": "",
+        "tooltip": "Режим приватности выключен",
+        "class": "inactive",
+    }
+
+
+def apply_privacy(paths: Paths, enable: bool) -> None:
+    """Enable or disable Privacy Mode and trigger associated desktop hooks."""
+    if enable:
+        paths.flag_file.parent.mkdir(parents=True, exist_ok=True)
+        paths.flag_file.write_text("enabled\n", encoding="utf-8")
+        set_mic_mute(paths, True)
+        clear_clipboard(paths)
+        purge_cache_tmp(paths.cache_tmp)
+        notify(
+            paths,
+            "Режим приватности",
+            "Включён: микрофон отключён, буфер и кэш очищены, облачный ИИ заблокирован",
+        )
+    else:
+        paths.flag_file.unlink(missing_ok=True)
+        set_mic_mute(paths, False)
+        notify(paths, "Режим приватности", "Выключён: микрофон и облачный ИИ разблокированы")
+    refresh_waybar(paths)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """Construct the CLI argument parser."""
+    parser = argparse.ArgumentParser(
+        prog="kora-privacy",
+        description="Kora OS toggleable Privacy Mode manager",
+    )
+    parser.add_argument("--waybar", action="store_true", help="Print Waybar JSON status")
+    sub = parser.add_subparsers(dest="command")
+    sub.add_parser("enable", help="Enable Privacy Mode")
+    sub.add_parser("disable", help="Disable Privacy Mode")
+    sub.add_parser("toggle", help="Toggle Privacy Mode")
+    sub.add_parser("status", help="Print Privacy Mode status as JSON")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Entry point for kora-privacy CLI."""
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    paths = resolve_paths()
+
+    if args.command == "enable":
+        apply_privacy(paths, True)
+    elif args.command == "disable":
+        apply_privacy(paths, False)
+    elif args.command == "toggle":
+        apply_privacy(paths, not paths.flag_file.is_file())
+    elif args.command != "status" and not args.waybar:
+        parser.print_help()
+        return 0
+
+    payload = get_waybar_payload(paths) if args.waybar else get_status(paths)
+    print(json.dumps(payload, ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
