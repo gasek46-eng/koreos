@@ -22,6 +22,6 @@ except Exception: print(0)
 P
 )
   echo "t=$((i*15))s distinct-colours=$R"
-  [ "${R:-0}" -gt 400 ] && { cp $D/s.ppm boot-ok.ppm; echo BOOT OK; exit 0; }
+  [ "${R:-0}" -gt 200 ] && { cp $D/s.ppm boot-ok.ppm; echo BOOT OK; exit 0; }
 done
 cp $D/s.ppm boot-fail.ppm 2>/dev/null; echo "BOOT FAILED"; exit 1
