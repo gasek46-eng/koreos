@@ -380,20 +380,42 @@ def spawn_tier1_server(
 ) -> subprocess.Popen[bytes]:
     pid_file, _, _, log_file = get_paths()
     if engine_name == "cheetah":
+        hw_prof_path = Path.home() / ".config" / "kora" / "hw_profile.json"
+        hw_prof: dict[str, Any] = {}
+        if not hw_prof_path.exists():
+            hw_prof_path.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                subprocess.run(
+                    [binary, "bench", "-m", str(model), "-o", str(hw_prof_path), "--tokens", "8"],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=25.0,
+                )
+            except (OSError, subprocess.SubprocessError):
+                pass
+        if hw_prof_path.exists():
+            try:
+                hw_prof = json.loads(hw_prof_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                hw_prof = {}
+        auto_threads = int(hw_prof.get("recommended_threads") or 0)
+        use_direct = bool(hw_prof.get("recommend_direct_io", True))
+        budget_mb = 0 if mem_budget_mb == 160 else mem_budget_mb
         cmd = [
             binary,
             "serve",
             "-m", str(model),
             "--host", HOST,
             "--port", str(port),
-            "--mem-budget-mb", str(mem_budget_mb),
-            "--direct-io",
+            "--mem-budget-mb", str(budget_mb),
             "--sched-idle",
             "--ioprio-idle",
             "--thermal-limit", "78",
             "--kv-q8",
             "--psi-guard",
         ]
+        if use_direct:
+            cmd.append("--direct-io")
+        if auto_threads > 0:
+            cmd.extend(["-t", str(auto_threads)])
     else:
         cmd = [
             binary,

@@ -335,6 +335,51 @@ def _handle_privacy(q: str, dry_run: bool) -> dict[str, Any]:
     return _exec_result_response("privacy_status", msg, info, extra)
 
 
+def _slm_tool_route(query: str, raw_reply: str, *, dry_run: bool = False) -> dict[str, Any] | None:
+    """Parse structured JSON tool call from local SLM and dispatch safely."""
+    s = raw_reply.strip()
+    lbr = s.find("{")
+    rbr = s.rfind("}")
+    if lbr < 0 or rbr <= lbr:
+        return None
+    try:
+        call = json.loads(s[lbr : rbr + 1])
+    except ValueError:
+        return None
+    if not isinstance(call, dict):
+        return None
+    tool = str(call.get("tool") or "").strip()
+    args = call.get("args") if isinstance(call.get("args"), dict) else {}
+    if tool == "find_files":
+        return _handle_search(str(args.get("query") or query), dry_run)
+    if tool == "set_theme":
+        theme = _match_theme(str(args.get("theme") or "").lower())
+        if theme:
+            info = run_cmd(["kora-theme", theme], timeout=6.0, dry_run=dry_run)
+            return _exec_result_response(f"theme:{theme}", f"Тема переключена: {theme}", info, {"theme": theme})
+    if tool == "sys_status":
+        return _handle_doctor(dry_run)
+    if tool == "open_app":
+        app = str(args.get("app") or "").strip()
+        if app and shutil.which(app):
+            info = run_cmd([app], background=True, dry_run=dry_run)
+            return _exec_result_response(f"open:{app}", f"Запущено: {app}", info)
+    if tool == "run_cmd":
+        sh_cmd = str(args.get("cmd") or "").strip()
+        if sh_cmd:
+            return make_resp(
+                True,
+                "confirm_cmd",
+                f"Подтвердите команду: {sh_cmd}",
+                {"shell_cmd": sh_cmd, "reason": str(args.get("reason") or ""), "requires_confirm": True},
+            )
+    if tool == "answer":
+        ans = str(args.get("text") or "").strip()
+        if ans:
+            return make_resp(True, "slm", ans, {"query": query})
+    return None
+
+
 def route_intent(query: str, *, dry_run: bool = False) -> dict[str, Any]:
     collapsed = " ".join(query.strip().split())
     if not collapsed:
@@ -504,7 +549,12 @@ def route_intent(query: str, *, dry_run: bool = False) -> dict[str, Any]:
                 f"SLM query (dry-run): {collapsed}",
                 {"query": collapsed, "executed": False, "dry_run": True, "privacy_enabled": is_privacy_enabled()},
             )
-        info = run_cmd(["kora-slm-ctl", "query", collapsed], timeout=35.0, dry_run=dry_run)
+        tool_prompt = (
+            "Ответь СТРОГО одним JSON-объектом без пояснений: "
+            '{"tool":"find_files|set_theme|sys_status|open_app|run_cmd|answer","args":{...}}. '
+            f"Запрос пользователя: {collapsed}"
+        )
+        info = run_cmd(["kora-slm-ctl", "query", tool_prompt], timeout=35.0, dry_run=dry_run)
         raw_out = info.get("stdout") or ""
         parsed: dict[str, Any] | None = None
         if raw_out:
@@ -516,6 +566,9 @@ def route_intent(query: str, *, dry_run: bool = False) -> dict[str, Any]:
                 parsed = None
         if info.get("executed") and info.get("returncode") == 0 and raw_out:
             reply = str((parsed or {}).get("response") or raw_out).strip()
+            routed = _slm_tool_route(collapsed, reply, dry_run=dry_run)
+            if routed is not None:
+                return routed
             extra: dict[str, Any] = {"query": collapsed, "privacy_enabled": is_privacy_enabled(), **info}
             if parsed and "tier" in parsed:
                 extra["tier"] = parsed["tier"]
@@ -587,6 +640,14 @@ class AgentBusServer:
 
         if cmd == "intent":
             return route_intent(query, dry_run=self.dry_run)
+
+        if cmd == "exec_confirmed":
+            sh_cmd = str(req.get("shell_cmd") or "").strip()
+            if not sh_cmd:
+                return make_resp(False, "error", "Пустая команда")
+            info = run_cmd(["/bin/sh", "-c", sh_cmd], timeout=20.0, dry_run=self.dry_run)
+            out_txt = (info.get("stdout") or info.get("stderr") or "Команда выполнена").strip()
+            return _exec_result_response("exec_confirmed", out_txt[:400], info)
 
         return make_resp(False, "error", f"Неизвестная команда cmd: {cmd}")
 

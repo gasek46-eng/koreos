@@ -236,7 +236,17 @@ def main(argv: list[str] | None = None) -> int:
 
     if resp.get("ok"):
         action = str(resp.get("action") or "")
-        results = resp.get("data", {}).get("results")
+        data = resp.get("data") or {}
+        if action == "confirm_cmd" and args.query is None:
+            sh_cmd = str(data.get("shell_cmd") or "")
+            if sh_cmd:
+                ans = wofi_dmenu(f"⚠ Выполнить: {sh_cmd}?", ["✅ Да, выполнить", "❌ Отмена"])
+                if ans == "✅ Да, выполнить":
+                    exec_resp = ensure_agentd_and_send(sock_path, {"cmd": "exec_confirmed", "shell_cmd": sh_cmd})
+                    msg = str((exec_resp or {}).get("message") or "Выполнено")
+                    notify("Kora AI", msg)
+            return 0
+        results = data.get("results")
         if action == "search" and isinstance(results, list) and args.query is None:
             show_search_results(results)
         elif action not in ("nightlight", "nightlight_on", "nightlight_off") or not resp.get("data", {}).get("executed"):

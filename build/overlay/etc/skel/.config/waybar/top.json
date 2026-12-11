@@ -101,11 +101,13 @@
  "custom/settings": {
   "format": "󰒓",
   "tooltip": false,
-  "on-click": "kora-settings"
+  "on-click": "kora-control-center",
+  "on-click-right": "kora-settings"
  },
  "custom/clock": {
   "exec": "LC_TIME=ru_RU.UTF-8 date +'%a %d %b  %H:%M'",
   "interval": 20,
-  "tooltip": false
+  "tooltip": false,
+  "on-click": "kora-control-center"
  }
 }

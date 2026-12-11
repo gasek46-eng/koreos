@@ -1,0 +1,79 @@
+#!/usr/bin/env python3
+"""Kora Control Center — быстрая шторка в стиле macOS через wofi."""
+
+from __future__ import annotations
+
+import os
+import shutil
+import subprocess
+from pathlib import Path
+
+
+def run_out(cmd: list[str]) -> str:
+    try:
+        r = subprocess.run(cmd, text=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=3.0)
+        return r.stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def dmenu(prompt: str, items: list[str]) -> str | None:
+    if not shutil.which("wofi"):
+        return None
+    p = subprocess.run(["wofi", "--dmenu", "-i", "-p", prompt], input="\n".join(items), text=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    return p.stdout.strip() if p.returncode == 0 else None
+
+
+def main() -> int:
+    theme_file = Path.home() / ".config" / "kora" / "theme"
+    cur_theme = theme_file.read_text(encoding="utf-8").strip() if theme_file.exists() else "night"
+    is_dark = cur_theme in ("night", "ocean", "forest", "sunset", "graphite")
+    wifi_state = run_out(["nmcli", "radio", "wifi"]) or "unknown"
+    bt_on = "Powered: yes" in run_out(["bluetoothctl", "show"])
+    pwr_prof = run_out(["powerprofilesctl", "get"]) or "balanced"
+
+    items = [
+        f"🎨 Тема: {'Светлая (day)' if is_dark else 'Тёмная (night)'}",
+        f"📶 Wi-Fi: {'Выключить' if wifi_state == 'enabled' else 'Включить'}",
+        f"🦷 Bluetooth: {'Выключить' if bt_on else 'Включить'}",
+        "🌙 Ночной свет (переключить)",
+        "🔊 Звук: Тише (-10%)",
+        "🔊 Звук: Громче (+10%)",
+        "🔇 Звук: Mute",
+        "☀ Яркость: -10%",
+        "☀ Яркость: +10%",
+        f"⚡ Питание ({pwr_prof}): Сменить профиль",
+        "⚙ Все настройки Kora",
+    ]
+    pick = dmenu("🎛 Пункт управления Kora", items)
+    if not pick:
+        return 0
+    if pick.startswith("🎨"):
+        subprocess.Popen(["kora-theme", "day" if is_dark else "night"], start_new_session=True)
+    elif pick.startswith("📶"):
+        subprocess.run(["nmcli", "radio", "wifi", "off" if wifi_state == "enabled" else "on"], check=False)
+    elif pick.startswith("🦷"):
+        subprocess.run(["bluetoothctl", "power", "off" if bt_on else "on"], check=False)
+    elif pick.startswith("🌙"):
+        subprocess.Popen(["kora-nightlight", "toggle"], start_new_session=True)
+    elif "Тише" in pick:
+        subprocess.run(["wpctl", "set-volume", "@DEFAULT_AUDIO_SINK@", "10%-"], check=False)
+    elif "Громче" in pick:
+        subprocess.run(["wpctl", "set-volume", "-l", "1", "@DEFAULT_AUDIO_SINK@", "10%+"], check=False)
+    elif "Mute" in pick:
+        subprocess.run(["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"], check=False)
+    elif "Яркость: -10%" in pick:
+        subprocess.run(["brightnessctl", "-q", "s", "10%-"], check=False)
+    elif "Яркость: +10%" in pick:
+        subprocess.run(["brightnessctl", "-q", "s", "+10%"], check=False)
+    elif pick.startswith("⚡"):
+        order = ["power-saver", "balanced", "performance"]
+        nxt = order[(order.index(pwr_prof) + 1) % len(order)] if pwr_prof in order else "balanced"
+        subprocess.run(["powerprofilesctl", "set", nxt], check=False)
+    elif pick.startswith("⚙"):
+        subprocess.Popen(["kora-settings"], start_new_session=True)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
