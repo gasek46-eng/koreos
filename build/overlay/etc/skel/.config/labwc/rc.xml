@@ -1,5 +1,6 @@
 <?xml version="1.0"?><labwc_config>
-<theme><name>Kora</name><cornerRadius>10</cornerRadius><font><name>Inter</name><size>10</size></font></theme>
+<theme><name>Kora</name><cornerRadius>12</cornerRadius><dropShadows>yes</dropShadows><titlebar><layout>close,iconify,maximize:</layout><showTitle>yes</showTitle></titlebar><font><name>Inter</name><size>10</size></font></theme>
+<placement><policy>center</policy></placement>
 <keyboard>
  <keybind key="W-space"><action name="Execute" command="kora-intent-bar"/></keybind>
  <keybind key="W-v"><action name="Execute" command="kora-voice --toggle"/></keybind>

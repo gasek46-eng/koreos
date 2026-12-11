@@ -157,14 +157,87 @@ void cheetah_engine_configure_isolation(cheetah_engine_t *eng, bool direct_io,
     if (ioprio_idle) {
         eng->pager.ioprio_idle_active = cheetah_apply_ioprio_idle();
     }
+    if (eng->qwen.ready) {
+        size_t ring_bytes = eng->qwen.ring.mmap_base ? 0 : 2u * eng->qwen.ring.slot_cap;
+        size_t pinned = 0;
+        for (uint64_t i = 0; i < eng->qwen.cfg.tensor_count && eng->qwen.entries; i++) {
+            const kora4_tensor_entry_t *e = &eng->qwen.entries[i];
+            if (strcmp(e->name, "model.embed_tokens.weight") == 0 && !eng->qwen.embed_aliased) {
+                pinned += (size_t)e->byte_len;
+            } else if (strcmp(e->name, "lm_head.weight") == 0 && !eng->qwen.lm_head_aliased) {
+                pinned += (size_t)e->byte_len;
+            }
+        }
+        size_t floor = ring_bytes + pinned + eng->qwen.kv.arena_bytes + eng->qwen.deltanet_bytes;
+        size_t budget = eng->mem_budget_mb * 1024u * 1024u;
+        if (budget > 0 && floor > budget) {
+            fprintf(stderr,
+                    "[mem] warning: resident floor ~%zu MB (ring %zu + pinned %zu + kv %zu) exceeds "
+                    "--mem-budget-mb %zu MB; page-cache eviction is active, expect more disk I/O\n",
+                    floor / (1024u * 1024u), ring_bytes / (1024u * 1024u),
+                    pinned / (1024u * 1024u), eng->qwen.kv.arena_bytes / (1024u * 1024u),
+                    eng->mem_budget_mb);
+        } else {
+            fprintf(stderr,
+                    "[mem] budget %zu MB, resident floor ~%zu MB (ring %zu + pinned %zu + kv %zu)\n",
+                    eng->mem_budget_mb, floor / (1024u * 1024u), ring_bytes / (1024u * 1024u),
+                    pinned / (1024u * 1024u), eng->qwen.kv.arena_bytes / (1024u * 1024u));
+        }
+#if !defined(__linux__)
+        fprintf(stderr, "[mem] note: page-cache eviction is best-effort on this OS; "
+                        "use --direct-io for a hard RSS cap\n");
+#endif
+    }
+}
+
+int cheetah_autoload_tokenizer(cheetah_engine_t *eng, const char *model_path) {
+    if (!eng || !model_path || !model_path[0]) return -1;
+    char cand[1024];
+    struct stat sb;
+    size_t ml = strlen(model_path);
+    const char *ext = strrchr(model_path, '.');
+    /* 1. <base>.tokenizer.json — the convention used by /api/models/pull
+     *    (e.g. qwen2.5-0.5b.kora4 -> qwen2.5-0.5b.tokenizer.json) */
+    if (ext && strcmp(ext, ".kora4") == 0 && ml > 6 && ml + 16 < sizeof(cand)) {
+        snprintf(cand, sizeof(cand), "%.*s.tokenizer.json", (int)(ml - 6), model_path);
+        if (stat(cand, &sb) == 0 && sb.st_size > 1024 &&
+            cheetah_bpe_load_json(&eng->bpe, cand) == 0) {
+            return 0;
+        }
+    }
+    /* 2. <model>.tokenizer.json — explicit same-file naming */
+    if (ml + 16 < sizeof(cand)) {
+        snprintf(cand, sizeof(cand), "%s.tokenizer.json", model_path);
+        if (stat(cand, &sb) == 0 && sb.st_size > 1024 &&
+            cheetah_bpe_load_json(&eng->bpe, cand) == 0) {
+            return 0;
+        }
+    }
+    /* 3. Shared tokenizer.json next to the model */
+    const char *slash = strrchr(model_path, '/');
+    if (!slash) slash = strrchr(model_path, '\\');
+    if (slash) {
+        snprintf(cand, sizeof(cand), "%.*s/tokenizer.json", (int)(slash - model_path), model_path);
+        if (stat(cand, &sb) == 0 && sb.st_size > 1024 &&
+            cheetah_bpe_load_json(&eng->bpe, cand) == 0) {
+            return 0;
+        }
+    }
+    /* 4. tokenizer.json in the current directory */
+    if (stat("tokenizer.json", &sb) == 0 && sb.st_size > 1024 &&
+        cheetah_bpe_load_json(&eng->bpe, "tokenizer.json") == 0) {
+        return 0;
+    }
+    return -1;
 }
 
 int cheetah_engine_init(cheetah_engine_t *eng, const char *model_path,
                         const char *kv_cache_path, size_t mem_budget_mb,
                         bool kv_q8, bool psi_guard) {
     memset(eng, 0, sizeof(*eng));
+    cheetah_hw_probe(&eng->hw, false);
     eng->simd = cheetah_detect_simd();
-    eng->mem_budget_mb = (mem_budget_mb > 0) ? mem_budget_mb : 160;
+    eng->mem_budget_mb = (mem_budget_mb > 0) ? mem_budget_mb : eng->hw.auto_mem_budget_mb;
     eng->kv_q8 = kv_q8;
     eng->psi_guard = psi_guard;
     eng->direct_io = false;
@@ -188,18 +261,7 @@ int cheetah_engine_init(cheetah_engine_t *eng, const char *model_path,
                 eng->model_loaded = true;
                 eng->pager.direct_io_active = eng->qwen.ring.using_o_direct;
             }
-            /* Auto-load sibling tokenizer.json if present next to .kora4 */
-            const char *sl = strrchr(model_path, '/');
-            char auto_tok[512];
-            if (sl && (size_t)(sl - model_path) + 20 < sizeof(auto_tok)) {
-                size_t dl = (size_t)(sl - model_path);
-                memcpy(auto_tok, model_path, dl);
-                snprintf(auto_tok + dl, sizeof(auto_tok) - dl, "/tokenizer.json");
-                struct stat tsb;
-                if (stat(auto_tok, &tsb) == 0 && tsb.st_size > 0) {
-                    cheetah_bpe_load_json(&eng->bpe, auto_tok);
-                }
-            }
+            (void)cheetah_autoload_tokenizer(eng, model_path);
         } else if (strstr(model_path, ".safetensors") != NULL) {
             if (cheetah_safetensors_open(model_path, &eng->st) == 0) {
                 eng->model_loaded = true;
@@ -221,6 +283,9 @@ void cheetah_engine_free(cheetah_engine_t *eng) {
     if (!eng) return;
     if (eng->qwen.ready) {
         cheetah_qwen_close(&eng->qwen);
+    }
+    if (eng->draft_loaded && eng->draft_qwen.ready) {
+        cheetah_qwen_close(&eng->draft_qwen);
     }
     if (eng->st.map_base) {
         cheetah_safetensors_close(&eng->st);
@@ -245,6 +310,32 @@ static void json_escape_into(const char *src, char *dst, size_t cap) {
         }
     }
     dst[j] = '\0';
+}
+
+static int prompt_lookup_draft(const uint32_t *prompt_ids, size_t n_prompt,
+                               const uint32_t *gen_ids, size_t n_gen,
+                               uint32_t *draft_out, int max_k) {
+    size_t total = n_prompt + n_gen;
+    if (total < 6 || max_k <= 0) return 0;
+    uint32_t k0 = (n_gen >= 3) ? gen_ids[n_gen - 3] : (n_gen == 2 ? prompt_ids[n_prompt - 1] : (n_gen == 1 ? prompt_ids[n_prompt - 2] : prompt_ids[n_prompt - 3]));
+    uint32_t k1 = (n_gen >= 2) ? gen_ids[n_gen - 2] : (n_gen == 1 ? prompt_ids[n_prompt - 1] : prompt_ids[n_prompt - 2]);
+    uint32_t k2 = (n_gen >= 1) ? gen_ids[n_gen - 1] : prompt_ids[n_prompt - 1];
+    /* Search backwards through prompt + generated tokens for 3-gram match */
+    for (size_t i = total - 4; i > 0; i--) {
+        uint32_t t0 = (i < n_prompt) ? prompt_ids[i] : gen_ids[i - n_prompt];
+        if (t0 != k0) continue;
+        uint32_t t1 = (i + 1 < n_prompt) ? prompt_ids[i + 1] : gen_ids[i + 1 - n_prompt];
+        uint32_t t2 = (i + 2 < n_prompt) ? prompt_ids[i + 2] : gen_ids[i + 2 - n_prompt];
+        if (t1 == k1 && t2 == k2) {
+            int got = 0;
+            for (int d = 0; d < max_k && i + 3 + (size_t)d < total - 1; d++) {
+                size_t idx = i + 3 + (size_t)d;
+                draft_out[got++] = (idx < n_prompt) ? prompt_ids[idx] : gen_ids[idx - n_prompt];
+            }
+            if (got > 0) return got;
+        }
+    }
+    return 0;
 }
 
 static double monotonic_ms(void) {
@@ -279,14 +370,35 @@ int cheetah_engine_generate_stream(cheetah_engine_t *eng, const char *system_pro
     if (!eng || !user_prompt || !out_buf || out_cap == 0) return -1;
     double t_start = monotonic_ms();
     if (out_ttft_ms) *out_ttft_ms = 0.0;
+    eng->pager.last_ttft_ms = 0.0;
+    eng->pager.last_tok_s = 0.0;
+    eng->pager.last_tokens = 0;
 
+    if (eng->qwen.ready && !eng->qwen.keep_ids && eng->bpe.vocab_size > 1000) {
+        cheetah_qwen_build_vocab_mask(&eng->qwen, &eng->bpe);
+    }
     if (eng->qwen.ready) {
-        char chatml[2048];
-        snprintf(chatml, sizeof(chatml), "<|im_start|>system\n%s<|im_end|>\n<|im_start|>user\n%s<|im_end|>\n<|im_start|>assistant\n",
-                 system_prompt ? system_prompt : "You are Kora OS.", user_prompt);
+        /* Support optional assistant prefill after "\n<|assistant_prefix|>" in system_prompt */
+        char sys_clean[1536];
+        const char *asst_prefix = "";
+        const char *pfx_tag = system_prompt ? strstr(system_prompt, "\n<|assistant_prefix|>") : NULL;
+        if (pfx_tag) {
+            size_t sl = (size_t)(pfx_tag - system_prompt);
+            if (sl >= sizeof(sys_clean)) sl = sizeof(sys_clean) - 1;
+            memcpy(sys_clean, system_prompt, sl);
+            sys_clean[sl] = '\0';
+            asst_prefix = pfx_tag + 21;
+        } else {
+            snprintf(sys_clean, sizeof(sys_clean), "%s", system_prompt ? system_prompt : "You are Kora Code.");
+        }
 
-        uint32_t prompt_ids[384];
-        size_t n_prompt = cheetah_bpe_encode(&eng->bpe, chatml, prompt_ids, 384);
+        char chatml[3072];
+        snprintf(chatml, sizeof(chatml),
+                 "<|im_start|>system\n%s<|im_end|>\n<|im_start|>user\n%s<|im_end|>\n<|im_start|>assistant\n%s",
+                 sys_clean, user_prompt, asst_prefix);
+
+        uint32_t prompt_ids[512];
+        size_t n_prompt = cheetah_bpe_encode(&eng->bpe, chatml, prompt_ids, 512);
         if (n_prompt == 0) {
             prompt_ids[0] = eng->bpe.bos_id;
             n_prompt = 1;
@@ -296,20 +408,89 @@ int cheetah_engine_generate_stream(cheetah_engine_t *eng, const char *system_pro
         float *logits = (float *)calloc(V, sizeof(float));
         if (!logits) return -1;
 
-        if (!eng->enable_thinking && eng->qwen.cfg.arch_gen >= 35 && n_prompt + 2 < 384) {
+        if (!eng->enable_thinking && eng->qwen.cfg.arch_gen >= 35 && n_prompt + 2 < 512) {
             prompt_ids[n_prompt++] = eng->bpe.think_start_id;
             prompt_ids[n_prompt++] = eng->bpe.think_end_id;
         }
 
+        char sys_pfx[1792];
+        snprintf(sys_pfx, sizeof(sys_pfx), "<|im_start|>system\n%s<|im_end|>\n<|im_start|>user\n", sys_clean);
+        uint32_t sys_ids[256];
+        size_t n_sys = cheetah_bpe_encode(&eng->bpe, sys_pfx, sys_ids, 256);
+
         cheetah_qwen_reset_state(&eng->qwen);
+        eng->qwen.progress_cb = eng->progress_cb;
+        eng->qwen.progress_ud = eng->progress_ud;
         int pos = 0;
         uint32_t mtp_draft = UINT32_MAX;
-        for (size_t i = 0; i < n_prompt && pos < eng->qwen.kv.max_seq - 4; i++, pos++) {
-            cheetah_qwen_forward_token(&eng->qwen, prompt_ids[i], pos, NULL, 0, logits, &mtp_draft, &eng->pager);
+        size_t n_prefill = n_prompt;
+        if ((int)n_prefill >= eng->qwen.kv.max_seq - 4) {
+            n_prefill = (size_t)(eng->qwen.kv.max_seq - 4);
         }
 
-        int limit = (max_tokens > 0 && max_tokens <= 256) ? max_tokens : 64;
+        /* System Prompt KV/DeltaNet Cache: skip re-evaluating identical system prefix */
+        if (n_sys > 0 && n_sys < n_prefill &&
+            memcmp(prompt_ids, sys_ids, n_sys * sizeof(uint32_t)) == 0 &&
+            eng->qwen.kv.k_q8 != NULL) {
+            cheetah_q8_kv_arena_t *kv = &eng->qwen.kv;
+            size_t kv_stride_l = (size_t)kv->max_seq * (size_t)kv->n_kv_heads * (size_t)kv->head_dim;
+            size_t kv_copy_l = n_sys * (size_t)kv->n_kv_heads * (size_t)kv->head_dim;
+            size_t sc_stride_l = (size_t)kv->max_seq * (size_t)kv->n_kv_heads;
+            size_t sc_copy_l = n_sys * (size_t)kv->n_kv_heads;
+
+            if (eng->qwen.sys_cache_len == n_sys && eng->qwen.sys_k_q8 &&
+                memcmp(eng->qwen.sys_cache_ids, sys_ids, n_sys * sizeof(uint32_t)) == 0) {
+                for (int l = 0; l < kv->n_layers; l++) {
+                    memcpy(kv->k_q8 + (size_t)l * kv_stride_l, eng->qwen.sys_k_q8 + (size_t)l * kv_copy_l, kv_copy_l);
+                    memcpy(kv->v_q8 + (size_t)l * kv_stride_l, eng->qwen.sys_v_q8 + (size_t)l * kv_copy_l, kv_copy_l);
+                    memcpy(kv->k_scale + (size_t)l * sc_stride_l, eng->qwen.sys_k_scale + (size_t)l * sc_copy_l, sc_copy_l * sizeof(float));
+                    memcpy(kv->v_scale + (size_t)l * sc_stride_l, eng->qwen.sys_v_scale + (size_t)l * sc_copy_l, sc_copy_l * sizeof(float));
+                }
+                if (eng->qwen.deltanet_state && eng->qwen.sys_deltanet_state) {
+                    memcpy(eng->qwen.deltanet_state, eng->qwen.sys_deltanet_state, eng->qwen.deltanet_bytes);
+                }
+                if (eng->qwen.deltanet_conv_state && eng->qwen.sys_deltanet_conv) {
+                    memcpy(eng->qwen.deltanet_conv_state, eng->qwen.sys_deltanet_conv, eng->qwen.deltanet_conv_bytes);
+                }
+                kv->cur_pos = (int)n_sys;
+            } else {
+                cheetah_qwen_prefill_batch(&eng->qwen, prompt_ids, n_sys, 0, logits, &mtp_draft, &eng->pager);
+                free(eng->qwen.sys_cache_ids); free(eng->qwen.sys_k_q8); free(eng->qwen.sys_v_q8);
+                free(eng->qwen.sys_k_scale); free(eng->qwen.sys_v_scale);
+                free(eng->qwen.sys_deltanet_state); free(eng->qwen.sys_deltanet_conv);
+                eng->qwen.sys_cache_ids = (uint32_t *)malloc(n_sys * sizeof(uint32_t));
+                eng->qwen.sys_k_q8 = (int8_t *)malloc((size_t)kv->n_layers * kv_copy_l);
+                eng->qwen.sys_v_q8 = (int8_t *)malloc((size_t)kv->n_layers * kv_copy_l);
+                eng->qwen.sys_k_scale = (float *)malloc((size_t)kv->n_layers * sc_copy_l * sizeof(float));
+                eng->qwen.sys_v_scale = (float *)malloc((size_t)kv->n_layers * sc_copy_l * sizeof(float));
+                eng->qwen.sys_deltanet_state = eng->qwen.deltanet_state ? (float *)malloc(eng->qwen.deltanet_bytes) : NULL;
+                eng->qwen.sys_deltanet_conv = eng->qwen.deltanet_conv_state ? (float *)malloc(eng->qwen.deltanet_conv_bytes) : NULL;
+                if (eng->qwen.sys_cache_ids && eng->qwen.sys_k_q8 && eng->qwen.sys_v_q8 &&
+                    eng->qwen.sys_k_scale && eng->qwen.sys_v_scale) {
+                    memcpy(eng->qwen.sys_cache_ids, sys_ids, n_sys * sizeof(uint32_t));
+                    for (int l = 0; l < kv->n_layers; l++) {
+                        memcpy(eng->qwen.sys_k_q8 + (size_t)l * kv_copy_l, kv->k_q8 + (size_t)l * kv_stride_l, kv_copy_l);
+                        memcpy(eng->qwen.sys_v_q8 + (size_t)l * kv_copy_l, kv->v_q8 + (size_t)l * kv_stride_l, kv_copy_l);
+                        memcpy(eng->qwen.sys_k_scale + (size_t)l * sc_copy_l, kv->k_scale + (size_t)l * sc_stride_l, sc_copy_l * sizeof(float));
+                        memcpy(eng->qwen.sys_v_scale + (size_t)l * sc_copy_l, kv->v_scale + (size_t)l * sc_stride_l, sc_copy_l * sizeof(float));
+                    }
+                    if (eng->qwen.sys_deltanet_state) memcpy(eng->qwen.sys_deltanet_state, eng->qwen.deltanet_state, eng->qwen.deltanet_bytes);
+                    if (eng->qwen.sys_deltanet_conv) memcpy(eng->qwen.sys_deltanet_conv, eng->qwen.deltanet_conv_state, eng->qwen.deltanet_conv_bytes);
+                    eng->qwen.sys_cache_len = n_sys;
+                }
+            }
+            cheetah_qwen_prefill_batch(&eng->qwen, prompt_ids + n_sys, n_prefill - n_sys, (int)n_sys, logits, &mtp_draft, &eng->pager);
+        } else {
+            cheetah_qwen_prefill_batch(&eng->qwen, prompt_ids, n_prefill, 0, logits, &mtp_draft, &eng->pager);
+        }
+        pos = (int)n_prefill;
+
+        int limit = (max_tokens > 0 && max_tokens <= 1200) ? max_tokens : 64;
         if (pos + limit >= eng->qwen.kv.max_seq) limit = eng->qwen.kv.max_seq - pos - 2;
+
+        if (asst_prefix[0] && on_token) {
+            on_token(asst_prefix, userdata);
+        }
 
         /* Only restrict byte-fallback synthetic models; full HF 152K models use full vocab */
         uint32_t printable_allow[96];
@@ -328,24 +509,95 @@ int cheetah_engine_generate_stream(cheetah_engine_t *eng, const char *system_pro
         size_t n_gen = 0;
         uint64_t rng = 0x9E3779B97F4A7C15ULL ^ (uint64_t)(eng->requests_served + 1);
 
-        for (int step = 0; step < limit; step++, pos++) {
-            /* Apply repetition penalty (1.15) over recent prompt & generated tokens to prevent 0.5B loops */
-            size_t p_start = (n_prompt > 48) ? (n_prompt - 48) : 0;
-            for (size_t pi = p_start; pi < n_prompt; pi++) {
-                uint32_t tid = prompt_ids[pi];
-                if (tid < V) logits[tid] = (logits[tid] > 0.0f) ? (logits[tid] / 1.12f) : (logits[tid] * 1.12f);
-            }
-            for (size_t gi = 0; gi < n_gen; gi++) {
-                uint32_t tid = gen_ids[gi];
-                if (tid < V) logits[tid] = (logits[tid] > 0.0f) ? (logits[tid] / 1.18f) : (logits[tid] * 1.18f);
-            }
+        bool use_metal_greedy = (temperature <= 1e-4f && !allow_ptr &&
+                                 eng->qwen.ring.mmap_base && !getenv("KORA_NO_METAL"));
+        bool use_draft = (use_metal_greedy && eng->draft_loaded && eng->draft_qwen.ready &&
+                          eng->draft_qwen.cfg.vocab_size == V);
+        float *draft_logits = use_draft ? (float *)calloc(V, sizeof(float)) : NULL;
+        int draft_pos = 0;
+        size_t draft_synced = 0;
+        if (use_draft && draft_logits) {
+            cheetah_qwen_reset_state(&eng->draft_qwen);
+            cheetah_qwen_prefill_batch(&eng->draft_qwen, prompt_ids, n_prefill, 0, draft_logits, NULL, NULL);
+            draft_pos = (int)n_prefill;
+        } else {
+            use_draft = false;
+        }
 
-            uint32_t next_tok = cheetah_sample_top_p(logits, V, temperature, 0.9f, &rng);
-            if (step == 0 && out_ttft_ms) {
+        for (int step = 0; step < limit; step++, pos++) {
+            uint32_t next_tok = 0;
+            bool emitted_spec = false;
+            if (step > 0 && use_metal_greedy) {
+                uint32_t draft_buf[5];
+                int k_draft = 0;
+                if (step + 5 < limit && pos + 5 < eng->qwen.kv.max_seq) {
+                    k_draft = prompt_lookup_draft(prompt_ids, n_prefill, gen_ids, n_gen, draft_buf, 4);
+                    if (k_draft == 0 && use_draft) {
+                        while (draft_synced < n_gen && draft_pos < eng->draft_qwen.kv.max_seq - 6) {
+                            cheetah_qwen_forward_token(&eng->draft_qwen, gen_ids[draft_synced++], draft_pos++,
+                                                       NULL, 0, draft_logits, NULL, NULL);
+                        }
+                        if (draft_synced == n_gen) {
+                            uint32_t dt = cheetah_sample_top_p(draft_logits, V, 0.0f, 1.0f, NULL);
+                            for (int d = 0; d < 4 && dt != eng->bpe.eos_id && dt != eng->bpe.im_end_id; d++) {
+                                draft_buf[k_draft++] = dt;
+                                if (d < 3 && draft_pos < eng->draft_qwen.kv.max_seq - 2) {
+                                    cheetah_qwen_forward_token(&eng->draft_qwen, dt, draft_pos++,
+                                                               NULL, 0, draft_logits, NULL, NULL);
+                                    dt = cheetah_sample_top_p(draft_logits, V, 0.0f, 1.0f, NULL);
+                                }
+                            }
+                        }
+                    }
+                }
+                if (k_draft > 0) {
+                    uint32_t ver_in[6], ver_out[6];
+                    ver_in[0] = gen_ids[n_gen - 1];
+                    for (int d = 0; d < k_draft; d++) ver_in[d + 1] = draft_buf[d];
+                    if (cheetah_metal_verify_k(&eng->qwen, ver_in, pos - 1, k_draft + 1, ver_out)) {
+                        int acc = 0;
+                        while (acc < k_draft && ver_out[acc] == draft_buf[acc]) acc++;
+                        if (acc < k_draft && eng->qwen.lin_heads > 0) {
+                            cheetah_metal_rollback_state();
+                            uint32_t dummy[6];
+                            cheetah_metal_verify_k(&eng->qwen, ver_in, pos - 1, acc + 1, dummy);
+                        }
+                        bool hit_eos = false;
+                        for (int a = 0; a < acc; a++) {
+                            if (draft_buf[a] == eng->bpe.eos_id || draft_buf[a] == eng->bpe.im_end_id) { hit_eos = true; break; }
+                            gen_ids[n_gen++] = draft_buf[a];
+                            eng->pager.mtp_drafted_tokens++;
+                        }
+                        if (!hit_eos) {
+                            next_tok = ver_out[acc];
+                            if (next_tok == eng->bpe.eos_id || next_tok == eng->bpe.im_end_id) hit_eos = true;
+                            else gen_ids[n_gen++] = next_tok;
+                        }
+                        step += acc;
+                        pos += acc;
+                        if (use_draft) draft_pos = pos;
+                        emitted_spec = true;
+                        if (hit_eos) break;
+                    }
+                }
+                if (!emitted_spec) {
+                    if (!cheetah_metal_forward_greedy(&eng->qwen, gen_ids[n_gen - 1], pos - 1, &next_tok)) {
+                        next_tok = cheetah_sample_top_p(logits, V, temperature, 0.9f, &rng);
+                    }
+                    if (next_tok == eng->bpe.eos_id || next_tok == eng->bpe.im_end_id) break;
+                    gen_ids[n_gen++] = next_tok;
+                }
+            } else {
+                next_tok = cheetah_sample_top_p(logits, V, temperature, 0.9f, &rng);
+                if (step == 0 && out_ttft_ms) {
+                    *out_ttft_ms = monotonic_ms() - t_start;
+                }
+                if (next_tok == eng->bpe.eos_id || next_tok == eng->bpe.im_end_id) break;
+                gen_ids[n_gen++] = next_tok;
+            }
+            if (step == 0 && out_ttft_ms && *out_ttft_ms == 0.0) {
                 *out_ttft_ms = monotonic_ms() - t_start;
             }
-            if (next_tok == eng->bpe.eos_id || next_tok == eng->bpe.im_end_id) break;
-            gen_ids[n_gen++] = next_tok;
 
             if (on_token && stream_acc) {
                 size_t dlen = cheetah_bpe_decode(&eng->bpe, gen_ids, n_gen, stream_acc, out_cap + 32);
@@ -361,7 +613,7 @@ int cheetah_engine_generate_stream(cheetah_engine_t *eng, const char *system_pro
                 }
             }
 
-            if (step + 1 < limit) {
+            if (step + 1 < limit && !use_metal_greedy) {
                 uint32_t next_draft = UINT32_MAX;
                 cheetah_qwen_forward_token(&eng->qwen, next_tok, pos, allow_ptr, n_printable, logits, &next_draft, &eng->pager);
                 if (mtp_draft != UINT32_MAX && step + 2 < limit) {
@@ -384,6 +636,13 @@ int cheetah_engine_generate_stream(cheetah_engine_t *eng, const char *system_pro
 
         eng->requests_served++;
         eng->tokens_generated += n_gen;
+        eng->qwen.progress_cb = NULL;
+        eng->qwen.progress_ud = NULL;
+        eng->pager.last_tokens = n_gen;
+        eng->pager.last_ttft_ms = out_ttft_ms ? *out_ttft_ms : 0.0;
+        double gen_ms_total = monotonic_ms() - t_start;
+        eng->pager.last_tok_s = (gen_ms_total > 1.0 && n_gen > 0)
+                                    ? ((double)n_gen * 1000.0 / gen_ms_total) : 0.0;
 
         const char *arch_str = (eng->qwen.cfg.arch_gen >= 38) ? "qwen3.8-hybrid" :
                                (eng->qwen.cfg.arch_gen >= 35) ? "qwen3.5-hybrid" :
@@ -399,8 +658,9 @@ int cheetah_engine_generate_stream(cheetah_engine_t *eng, const char *system_pro
                      (unsigned long long)eng->pager.mtp_drafted_tokens,
                      eng->qwen.ring.using_o_direct ? "true" : "false", n_gen, esc);
         } else {
-            snprintf(out_buf, out_cap, "%s", stream_acc[0] ? stream_acc : "[kora-cheetah qwen ok]");
+            snprintf(out_buf, out_cap, "%s%s", asst_prefix, stream_acc[0] ? stream_acc : "[kora-cheetah qwen ok]");
         }
+        free(draft_logits);
         free(stream_acc);
         free(gen_ids);
         free(logits);
@@ -507,6 +767,16 @@ int cheetah_run_self_test(void) {
     float q4_nt_dot = cheetah_dot_q4_0_nt_f32(qblocks, b, 64);
     if (fabsf(q4_dot - ref_dot) > 0.35f || fabsf(q4_dot - q4_nt_dot) > 1e-5f) {
         fprintf(stderr, "FAIL: Non-temporal Q4_0 mismatch\n");
+        return 1;
+    }
+    cheetah_block_q4_0_f16_t q16[2];
+    for (int bi = 0; bi < 2; bi++) {
+        q16[bi].scale_f16 = cheetah_f32_to_f16(qblocks[bi].scale);
+        memcpy(q16[bi].qs, qblocks[bi].qs, 16);
+    }
+    float q16_dot = cheetah_dot_q4_0_f16_nt_f32(q16, b, 64);
+    if (fabsf(q16_dot - q4_dot) > 1e-2f) {
+        fprintf(stderr, "FAIL: Q4_0_F16 scale mismatch\n");
         return 1;
     }
 

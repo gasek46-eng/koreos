@@ -7,6 +7,10 @@ ifeq ($(OS),Windows_NT)
 endif
 
 SRC = src/kernels.c src/pager.c src/zero_impact.c src/tokenizer.c src/transformer.c src/safetensors.c src/engine.c src/server.c src/main.c
+ifeq ($(shell uname -s),Darwin)
+    SRC += src/metal_backend.m
+    LDFLAGS += -framework Metal -framework Foundation
+endif
 BIN ?= kora-cheetah
 
 .PHONY: all clean test install

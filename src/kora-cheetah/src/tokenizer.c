@@ -334,6 +334,10 @@ int cheetah_bpe_load_json(cheetah_bpe_t *bpe, const char *json_path) {
         cheetah_bpe_init_byte_fallback(bpe);
         return 0;
     }
+    /* Only tokens actually present in this model's vocab may be treated as
+     * special; otherwise literal "<think>" would map to a random fallback id. */
+    bpe->think_start_id = UINT32_MAX;
+    bpe->think_end_id = UINT32_MAX;
 
     FILE *fp = fopen(json_path, "rb");
     if (!fp) return -1;
@@ -439,6 +443,10 @@ int cheetah_bpe_load_json(cheetah_bpe_t *bpe, const char *json_path) {
     int id_ime = bpe_lookup_token(bpe, "<|im_end|>");
     int id_ths = bpe_lookup_token(bpe, "<think>");
     int id_the = bpe_lookup_token(bpe, "</think>");
+    bpe->im_start_id = UINT32_MAX;
+    bpe->im_end_id = UINT32_MAX;
+    bpe->think_start_id = UINT32_MAX;
+    bpe->think_end_id = UINT32_MAX;
     if (id_eot >= 0) { bpe->eos_id = (uint32_t)id_eot; bpe->bos_id = (uint32_t)id_eot; }
     if (id_ims >= 0) bpe->im_start_id = (uint32_t)id_ims;
     if (id_ime >= 0) bpe->im_end_id = (uint32_t)id_ime;
@@ -493,45 +501,85 @@ int cheetah_bpe_load_json(cheetah_bpe_t *bpe, const char *json_path) {
     return 0;
 }
 
-/* Encode raw UTF-8 segment using GPT-2 byte-level mapping + O(1) hash-indexed BPE merges */
-static size_t encode_bpe_segment(const cheetah_bpe_t *bpe, const unsigned char *seg, size_t seg_len,
-                                 uint32_t *out_ids, size_t max_ids) {
-    if (seg_len == 0 || max_ids == 0) return 0;
+/* --- GPT-2/Qwen pre-tokenization: (?i:'s|'t|'re|'ve|'m|'ll|'d) |
+ * [^\r\n\p{L}\p{N}]?\p{L}+ | \p{N} | ?[^\s\p{L}\p{N}]+[\r\n]* |
+ * \s*[\r\n]+ | \s+(?!\S) | \s+  (Qwen tokenizer.json pre_tokenizer) --- */
+static size_t u8_one(const unsigned char *s, size_t n, size_t i, uint32_t *cp) {
+    if (i >= n) return 0;
+    unsigned char b = s[i];
+    if (b < 0x80) { *cp = b; return 1; }
+    int extra = (b >= 0xF0) ? 3 : (b >= 0xE0) ? 2 : (b >= 0xC0) ? 1 : 0;
+    if (extra == 0 || i + (size_t)extra >= n) { *cp = b; return 1; }
+    uint32_t v = (uint32_t)(b & (0x7Fu >> extra));
+    for (int k = 1; k <= extra; k++) {
+        if ((s[i + (size_t)k] & 0xC0u) != 0x80u) { *cp = b; return 1; }
+        v = (v << 6) | (uint32_t)(s[i + (size_t)k] & 0x3Fu);
+    }
+    *cp = v;
+    return (size_t)(1 + extra);
+}
 
-    /* Pre-tokenize into GPT-2 word chunks (attach leading space to word, isolate newlines/punct) */
-    size_t total = 0;
-    size_t pos = 0;
+static bool cp_is_space(uint32_t c) {
+    return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v' ||
+           c == 0xA0u || (c >= 0x2000u && c <= 0x200Au) || c == 0x2028u || c == 0x2029u ||
+           c == 0x202Fu || c == 0x205Fu || c == 0x3000u;
+}
+
+static bool cp_is_digit(uint32_t c) {
+    return (c >= '0' && c <= '9') || (c >= 0x660u && c <= 0x669u) ||
+           (c >= 0x6F0u && c <= 0x6F9u) || (c >= 0x966u && c <= 0x96Fu) ||
+           (c >= 0xFF10u && c <= 0xFF19u);
+}
+
+/* Non-ASCII punctuation/symbol ranges; everything else non-ASCII counts as a letter. */
+static bool cp_is_punct(uint32_t c) {
+    if (cp_is_space(c) || cp_is_digit(c)) return false;
+    if (c < 0x80) return !isalpha((int)c);
+    return (c >= 0xA1u && c <= 0xBFu) || (c >= 0x2000u && c <= 0x206Fu) ||
+           (c >= 0x2190u && c <= 0x2BFFu) || (c >= 0x2E00u && c <= 0x2E7Fu) ||
+           (c >= 0x3000u && c <= 0x303Fu) || (c >= 0xFE00u && c <= 0xFE6Fu) ||
+           (c >= 0xFF00u && c <= 0xFF65u) || (c >= 0x1F000u && c <= 0x1FAFFu);
+}
+
+static bool cp_is_letter(uint32_t c) {
+    return !cp_is_space(c) && !cp_is_digit(c) && !cp_is_punct(c);
+}
+
+static bool ascii_ci_eq(const unsigned char *p, const char *lit, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        unsigned char a = p[i];
+        if (a >= 'A' && a <= 'Z') a = (unsigned char)(a - 'A' + 'a');
+        if (a != (unsigned char)lit[i]) return false;
+    }
+    return true;
+}
+
+static size_t contraction_len(const unsigned char *s, size_t n, size_t i) {
+    static const char *sfx[] = {"s", "t", "re", "ve", "m", "ll", "d"};
+    if (i >= n || s[i] != '\'') return 0;
+    for (size_t k = 0; k < sizeof(sfx) / sizeof(sfx[0]); k++) {
+        size_t l = strlen(sfx[k]);
+        if (i + 1 + l <= n && ascii_ci_eq(s + i + 1, sfx[k], l)) return 1 + l;
+    }
+    return 0;
+}
+
+/* GPT-2 byte-level mapping + BPE merges for one pre-token chunk (<=512 bytes per pass). */
+static size_t bpe_push_chunk(const cheetah_bpe_t *bpe, const unsigned char *seg, size_t len,
+                             uint32_t *out_ids, size_t max_ids) {
     uint32_t work[512];
-
-    while (pos < seg_len && total < max_ids) {
-        size_t start = pos;
-        if (seg[pos] == '\n' || seg[pos] == '\r') {
-            pos++;
-        } else {
-            if (seg[pos] == ' ') pos++;
-            if (pos < seg_len) {
-                bool first_alnum = (seg[pos] >= 0x80u) || isalnum(seg[pos]);
-                pos++;
-                while (pos < seg_len && seg[pos] != ' ' && seg[pos] != '\n' && seg[pos] != '\r') {
-                    bool cur_alnum = (seg[pos] >= 0x80u) || isalnum(seg[pos]);
-                    if (cur_alnum != first_alnum) break;
-                    pos++;
-                }
-            }
-        }
-
-        size_t clen = pos - start;
-        if (clen > 512) clen = 512;
+    size_t total = 0;
+    for (size_t off = 0; off < len && total < max_ids; ) {
+        size_t part = len - off;
+        if (part > 512) part = 512;
         size_t wn = 0;
-        for (size_t i = 0; i < clen; i++) {
-            unsigned char b = seg[start + i];
+        for (size_t i = 0; i < part; i++) {
+            unsigned char b = seg[off + i];
             work[wn++] = bpe->hf_byte_level ? bpe->byte_tok_ids[b] : (uint32_t)b;
         }
-
         if (bpe->merge_count > 0 && wn >= 2) {
             while (wn >= 2) {
-                uint32_t best_rank = UINT32_MAX;
-                uint32_t best_out = 0;
+                uint32_t best_rank = UINT32_MAX, best_out = 0;
                 size_t best_idx = 0;
                 for (size_t i = 0; i + 1 < wn; i++) {
                     uint32_t rnk = 0, oid = 0;
@@ -543,14 +591,100 @@ static size_t encode_bpe_segment(const cheetah_bpe_t *bpe, const unsigned char *
                 }
                 if (best_rank == UINT32_MAX) break;
                 work[best_idx] = best_out;
-                memmove(&work[best_idx + 1], &work[best_idx + 2], (wn - best_idx - 2) * sizeof(uint32_t));
+                memmove(&work[best_idx + 1], &work[best_idx + 2],
+                        (wn - best_idx - 2) * sizeof(uint32_t));
                 wn--;
             }
         }
+        for (size_t i = 0; i < wn && total < max_ids; i++) out_ids[total++] = work[i];
+        off += part;
+    }
+    return total;
+}
 
-        for (size_t i = 0; i < wn && total < max_ids; i++) {
-            out_ids[total++] = work[i];
+/* Encode raw UTF-8 segment using GPT-2/Qwen pre-tokenization + BPE merges */
+static size_t encode_bpe_segment(const cheetah_bpe_t *bpe, const unsigned char *seg, size_t seg_len,
+                                 uint32_t *out_ids, size_t max_ids) {
+    if (seg_len == 0 || max_ids == 0) return 0;
+    size_t total = 0, pos = 0;
+
+    while (pos < seg_len && total < max_ids) {
+        size_t start = pos;
+        uint32_t cp = 0;
+        size_t step = u8_one(seg, seg_len, pos, &cp);
+        if (step == 0) break;
+        uint32_t ncp = 0;
+        size_t nstep = u8_one(seg, seg_len, pos + step, &ncp);
+        bool next_letter = (nstep > 0 && cp_is_letter(ncp));
+
+        size_t cl = contraction_len(seg, seg_len, pos);
+        if (cl > 0) {
+            pos += cl;
+        } else if (cp_is_letter(cp)) {
+            pos += step;
+            while (pos < seg_len) {
+                uint32_t c2 = 0;
+                size_t s2 = u8_one(seg, seg_len, pos, &c2);
+                if (s2 == 0 || !cp_is_letter(c2)) break;
+                pos += s2;
+            }
+        } else if (cp != '\r' && cp != '\n' && !cp_is_digit(cp) && next_letter) {
+            pos += step; /* whitespace/punct + following letters */
+            while (pos < seg_len) {
+                uint32_t c2 = 0;
+                size_t s2 = u8_one(seg, seg_len, pos, &c2);
+                if (s2 == 0 || !cp_is_letter(c2)) break;
+                pos += s2;
+            }
+        } else if (cp_is_digit(cp)) {
+            pos += step; /* \p{N}: one digit per pre-token */
+        } else if (cp_is_space(cp) && cp != '\r' && cp != '\n' && cp_is_punct(ncp)) {
+            pos += step; /* ?[^\s\p{L}\p{N}]+[\r\n]*: space + punctuation */
+            while (pos < seg_len) {
+                uint32_t c2 = 0;
+                size_t s2 = u8_one(seg, seg_len, pos, &c2);
+                if (s2 == 0 || !cp_is_punct(c2)) break;
+                pos += s2;
+            }
+            while (pos < seg_len) {
+                uint32_t c2 = 0;
+                size_t s2 = u8_one(seg, seg_len, pos, &c2);
+                if (s2 == 0 || (c2 != '\r' && c2 != '\n')) break;
+                pos += s2;
+            }
+        } else if (cp_is_space(cp)) {
+            size_t run_end = pos, last_nl = pos;
+            bool has_nl = false;
+            while (run_end < seg_len) {
+                uint32_t c2 = 0;
+                size_t s2 = u8_one(seg, seg_len, run_end, &c2);
+                if (s2 == 0 || !cp_is_space(c2)) break;
+                run_end += s2;
+                if (c2 == '\n' || c2 == '\r') { has_nl = true; last_nl = run_end; }
+            }
+            if (has_nl) {
+                pos = last_nl; /* \s*[\r\n]+ */
+            } else if (run_end < seg_len && run_end - pos > step) {
+                pos = run_end - step; /* \s+(?!\S) backtracking: keep one space */
+            } else {
+                pos = run_end;
+            }
+        } else {
+            pos += step; /* ?[^\s\p{L}\p{N}]+[\r\n]* */
+            while (pos < seg_len) {
+                uint32_t c2 = 0;
+                size_t s2 = u8_one(seg, seg_len, pos, &c2);
+                if (s2 == 0 || !cp_is_punct(c2)) break;
+                pos += s2;
+            }
+            while (pos < seg_len) {
+                uint32_t c2 = 0;
+                size_t s2 = u8_one(seg, seg_len, pos, &c2);
+                if (s2 == 0 || (c2 != '\r' && c2 != '\n')) break;
+                pos += s2;
+            }
         }
+        total += bpe_push_chunk(bpe, seg + start, pos - start, out_ids + total, max_ids - total);
     }
     return total;
 }

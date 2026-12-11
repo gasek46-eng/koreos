@@ -1,0 +1,8 @@
+models/
+*.kora4
+*.safetensors
+*.kckv
+*.exe
+kora-cheetah
+kora-cheetah-linux-*
+kora-cheetah-macos-*

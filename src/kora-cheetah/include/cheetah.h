@@ -5,7 +5,7 @@
 #include <stdint.h>
 #include <stdbool.h>
 
-#define CHEETAH_VERSION "1.4.0"
+#define CHEETAH_VERSION "2.4.0"
 #define CHEETAH_MAX_TENSORS 4096
 #define CHEETAH_Q4_BLOCK 32
 #define CHEETAH_PAGE_ALIGN 4096u
@@ -19,11 +19,13 @@
 #define QWEN_FLAG_TIE_EMBED        (1u << 4) /* tie_word_embeddings: lm_head shares Q4_0 embed_tokens */
 
 typedef enum {
-    DTYPE_F32  = 0,
-    DTYPE_F16  = 1,
-    DTYPE_BF16 = 2,
-    DTYPE_Q4_0 = 3, /* 4-bit block-32 quantized */
-    DTYPE_I2_S = 4  /* BitNet b1.58 ternary {-1, 0, +1} packed 4 weights/byte */
+    DTYPE_F32   = 0,
+    DTYPE_F16   = 1,
+    DTYPE_BF16  = 2,
+    DTYPE_Q4_0  = 3, /* 4-bit block-32 quantized (20 bytes/32 weights) */
+    DTYPE_I2_S  = 4, /* BitNet b1.58 ternary {-1, 0, +1} packed 4 weights/byte */
+    DTYPE_Q3_NF = 5, /* 3-bit NormalFloat + FP16 scale block-32 (14 bytes/32 weights, 30% smaller!) */
+    DTYPE_Q4_0_F16 = 6 /* Q4_0 with FP16 block scale: 18 bytes/32 weights (10% smaller) */
 } cheetah_dtype_t;
 
 typedef enum {
@@ -37,6 +39,16 @@ typedef struct {
     float scale;
     uint8_t qs[16];
 } cheetah_block_q4_0_t;
+
+typedef struct {
+    uint16_t scale_f16;
+    uint8_t qs[12];
+} cheetah_block_q3_nf_t;
+
+typedef struct {
+    uint16_t scale_f16;
+    uint8_t qs[16];
+} cheetah_block_q4_0_f16_t;
 
 typedef struct {
     char name[128];
@@ -79,6 +91,11 @@ typedef struct {
     uint64_t thermal_pauses;
     uint64_t deltanet_steps;
     uint64_t mtp_drafted_tokens;
+    uint64_t expert_cache_hits;
+    uint64_t expert_cache_misses;
+    double last_ttft_ms;
+    double last_tok_s;
+    size_t last_tokens;
 } cheetah_pager_stats_t;
 
 /* 1. O_DIRECT 4KB-Aligned Double Ring Buffer (zero Linux Page Cache pollution) */
@@ -90,6 +107,14 @@ typedef struct {
     size_t slot_cap;
     uint8_t *slots[2];
     int active_slot;
+    const uint8_t *last_ptr; /* last mmap extent handed out, evictable under --mem-budget-mb */
+    size_t last_len;
+    uint8_t *oversize_buf; /* one-off load buffer (embeddings/lm_head) kept out of the ring */
+    size_t oversize_cap;
+    uint64_t prefetch_off;
+    size_t prefetch_len;
+    int prefetch_slot;
+    void *prefetch_ctx;
 } cheetah_direct_ring_t;
 
 /* 2. Pure-RAM Q8 KV-Cache Arena (only allocates for full-attention layers in Qwen 3.5-3.8!) */
@@ -181,10 +206,35 @@ typedef struct {
     size_t deltanet_conv_bytes;
     float *pinned_embed;                /* Used only for tiny unquantized F32 embeddings */
     cheetah_block_q4_0_t *pinned_embed_q4; /* Compact Q4_0 embeddings (~6.4x less RAM on 152k vocab) */
+    bool embed_aliased;                 /* True when pinned_embed_q4 aliases mmap_base (0 extra RAM) */
+    bool embed_f16;                     /* pinned_embed_q4 points at cheetah_block_q4_0_f16_t */
     float *pinned_norm;
     cheetah_block_q4_0_t *pinned_lm_head;
-    bool lm_head_aliased;               /* True when lm_head shares pinned_embed_q4 (0 extra RAM) */
+    bool lm_head_aliased;               /* True when lm_head shares pinned_embed_q4 or mmap_base (0 extra RAM) */
+    bool lm_head_f16;                   /* pinned_lm_head points at cheetah_block_q4_0_f16_t */
+    uint32_t *keep_ids;                 /* RU/EN/Code vocab subset: CJK lm_head rows are never touched */
+    size_t n_keep;
+    int attn_head_dim;                  /* Explicit head_dim (e.g. 256 in Qwen3.5 even if H/n_heads=128) */
+    int rotary_dim;                     /* Partial RoPE dims (e.g. 64 when partial_rotary_factor=0.25) */
+    int lin_heads;                      /* Qwen3.5 linear_attn num_v_heads (e.g. 16 or 32) */
+    int lin_k_heads;                    /* Qwen3.5 linear_attn num_k_heads (e.g. 16) */
+    int lin_head_dim;                   /* Qwen3.5 linear_attn head_dim (e.g. 128) */
+    bool attn_output_gate;              /* Qwen3.5 q_proj outputs [q, gate] (2 * n_heads * head_dim) */
+    float *imatrix_xn;                  /* Optional calibration buffer [n_layers * hidden_dim] */
+    float *imatrix_ffn;                 /* Optional calibration buffer [n_layers * ffn_dim] */
+    uint64_t imatrix_tokens;
+    uint32_t *sys_cache_ids;            /* Cached system-prompt prefix token IDs */
+    size_t sys_cache_len;
+    int8_t *sys_k_q8;
+    int8_t *sys_v_q8;
+    float *sys_k_scale;
+    float *sys_v_scale;
+    float *sys_deltanet_state;
+    float *sys_deltanet_conv;
+    void *expert_cache;                 /* Hot-Expert LRU RAM cache for --direct-io MoE */
     bool ready;
+    void (*progress_cb)(void *ud, int done, int total);
+    void *progress_ud;
 } cheetah_qwen_model_t;
 
 typedef enum {
@@ -197,10 +247,31 @@ typedef enum {
 } cheetah_fsm_state_t;
 
 typedef struct {
+    char os_name[32];
+    char arch_name[32];
+    char simd_name[32];
+    char gpu_name[64];
+    bool has_metal;
+    bool has_sdot;
+    int cpu_cores;
+    int recommended_threads;
+    size_t total_ram_mb;
+    size_t avail_ram_mb;
+    size_t auto_mem_budget_mb;
+    bool recommend_direct_io;
+    char recommended_quant[32];
+    double mem_bw_gb_s;
+} cheetah_hw_profile_t;
+
+typedef struct {
     char model_path[512];
     char kv_cache_path[512];
     char tokenizer_path[512];
     char workspace_dir[512];
+    char cloud_api_url[256];
+    char cloud_api_key[256];
+    char cloud_model[128];
+    bool use_cloud_tier2;
     size_t mem_budget_mb;
     bool kv_q8;
     bool psi_guard;
@@ -214,11 +285,16 @@ typedef struct {
     cheetah_simd_t simd;
     cheetah_safetensors_t st;
     cheetah_qwen_model_t qwen;
+    cheetah_qwen_model_t draft_qwen;
     cheetah_bpe_t bpe;
     bool model_loaded;
+    bool draft_loaded;
     cheetah_pager_stats_t pager;
+    cheetah_hw_profile_t hw;
     uint64_t requests_served;
     uint64_t tokens_generated;
+    void (*progress_cb)(void *ud, int done, int total);
+    void *progress_ud;
 } cheetah_engine_t;
 
 /* SIMD, Thread Pool, Non-Temporal Stream Loads & Quantized Kernels (src/kernels.c) */
@@ -229,12 +305,65 @@ void cheetah_threadpool_shutdown(void);
 int cheetah_threadpool_num_threads(void);
 float cheetah_bf16_to_f32(uint16_t v);
 float cheetah_f16_to_f32(uint16_t v);
+uint16_t cheetah_f32_to_f16(float f);
 void cheetah_quantize_q4_0(const float *src, cheetah_block_q4_0_t *dst, size_t n);
+void cheetah_quantize_q3_nf(const float *src, cheetah_block_q3_nf_t *dst, size_t n);
+void cheetah_quantize_q3_nf_imatrix(const float *src, cheetah_block_q3_nf_t *dst, size_t n,
+                                    const float *col_imp, size_t cols);
+int cheetah_compress_kora4_imatrix(const char *in_kora4_path, const char *out_kora4_path, const char *tok_path);
+void cheetah_hw_probe(cheetah_hw_profile_t *out, bool run_bw_test);
 float cheetah_dot_f32(const float *a, const float *b, size_t n);
 float cheetah_dot_q4_0_f32(const cheetah_block_q4_0_t *blocks, const float *x, size_t n);
 float cheetah_dot_q4_0_nt_f32(const cheetah_block_q4_0_t *blocks, const float *x, size_t n);
+float cheetah_dot_q4_0_f16_f32(const cheetah_block_q4_0_f16_t *blocks, const float *x, size_t n);
+float cheetah_dot_q4_0_f16_nt_f32(const cheetah_block_q4_0_f16_t *blocks, const float *x, size_t n);
+void cheetah_matvec_q4_0_f16_nt(const cheetah_block_q4_0_f16_t *w, const float *x, float *out,
+                                size_t rows, size_t cols);
+void cheetah_matbatch_q4_0_f16_nt(const cheetah_block_q4_0_f16_t *w, const float *x_batch, float *out_batch,
+                                  size_t n_tokens, size_t rows, size_t cols);
+int cheetah_repack_q4_f16(const char *in_path, const char *out_path);
+void cheetah_profile_begin(void);
+void cheetah_profile_end(void);
+double cheetah_profile_energy(const char *name);
+int cheetah_quantize_map(const char *in_path, const char *out_path, const char *map_path);
+float cheetah_dot_q3_nf_f32(const cheetah_block_q3_nf_t *blocks, const float *x, size_t n);
 void cheetah_matvec_q4_0_nt(const cheetah_block_q4_0_t *w, const float *x, float *out,
                             size_t rows, size_t cols);
+void cheetah_matbatch_q4_0_nt(const cheetah_block_q4_0_t *w, const float *x_batch, float *out_batch,
+                              size_t n_tokens, size_t rows, size_t cols);
+void cheetah_matbatch_q3_nf_nt(const cheetah_block_q3_nf_t *w, const float *x_batch, float *out_batch,
+                               size_t n_tokens, size_t rows, size_t cols);
+#ifdef __APPLE__
+bool cheetah_metal_init(void);
+const char *cheetah_metal_device_name(void);
+void cheetah_metal_shutdown(void);
+bool cheetah_metal_register_mmap(const void *base, size_t size);
+bool cheetah_metal_prepare_model(cheetah_qwen_model_t *m);
+void cheetah_metal_reset_state(void);
+bool cheetah_metal_forward_token(cheetah_qwen_model_t *m, uint32_t token_id, int pos, float *out_logits);
+bool cheetah_metal_forward_greedy(cheetah_qwen_model_t *m, uint32_t token_id, int pos, uint32_t *out_best_id);
+bool cheetah_metal_verify_k(cheetah_qwen_model_t *m, const uint32_t *tokens, int start_pos, int k, uint32_t *out_best_ids);
+void cheetah_metal_rollback_state(void);
+bool cheetah_metal_matbatch(const void *w, cheetah_dtype_t dtype, const float *x_batch, float *out_batch,
+                          size_t n_tokens, size_t rows, size_t cols);
+#else
+static inline bool cheetah_metal_init(void) { return false; }
+static inline const char *cheetah_metal_device_name(void) { return "none"; }
+static inline void cheetah_metal_shutdown(void) {}
+static inline bool cheetah_metal_register_mmap(const void *base, size_t size) { (void)base; (void)size; return false; }
+static inline bool cheetah_metal_prepare_model(cheetah_qwen_model_t *m) { (void)m; return false; }
+static inline void cheetah_metal_reset_state(void) {}
+static inline bool cheetah_metal_forward_token(cheetah_qwen_model_t *m, uint32_t token_id, int pos, float *out_logits) { (void)m; (void)token_id; (void)pos; (void)out_logits; return false; }
+static inline bool cheetah_metal_forward_greedy(cheetah_qwen_model_t *m, uint32_t token_id, int pos, uint32_t *out_best_id) { (void)m; (void)token_id; (void)pos; (void)out_best_id; return false; }
+static inline bool cheetah_metal_verify_k(cheetah_qwen_model_t *m, const uint32_t *tokens, int start_pos, int k, uint32_t *out_best_ids) { (void)m; (void)tokens; (void)start_pos; (void)k; (void)out_best_ids; return false; }
+static inline void cheetah_metal_rollback_state(void) {}
+static inline bool cheetah_metal_matbatch(const void *w, cheetah_dtype_t dtype, const float *x_batch, float *out_batch,
+                                          size_t n_tokens, size_t rows, size_t cols) {
+    (void)w; (void)dtype; (void)x_batch; (void)out_batch; (void)n_tokens; (void)rows; (void)cols;
+    return false;
+}
+#endif
+int cheetah_compress_kora4_smart(const char *in_kora4_path, const char *out_kora4_path);
 void cheetah_pack_b158(const int8_t *ternary, uint8_t *packed, size_t n);
 float cheetah_dot_b158_lut(const uint8_t *packed_ternary, const float *x, size_t n, float scale);
 
@@ -256,6 +385,7 @@ int cheetah_direct_ring_open(cheetah_direct_ring_t *ring, const char *path, size
 void cheetah_direct_ring_close(cheetah_direct_ring_t *ring);
 const void *cheetah_direct_ring_read_extent(cheetah_direct_ring_t *ring, uint64_t aligned_offset,
                                             size_t byte_len, cheetah_pager_stats_t *st);
+void cheetah_direct_ring_prefetch(cheetah_direct_ring_t *ring, uint64_t aligned_offset, size_t byte_len);
 int cheetah_q8_kv_arena_init(cheetah_q8_kv_arena_t *kv, int n_layers, int n_kv_heads, int head_dim, int max_seq);
 void cheetah_q8_kv_arena_free(cheetah_q8_kv_arena_t *kv);
 void cheetah_q8_kv_store(cheetah_q8_kv_arena_t *kv, int layer, int pos, const float *k, const float *v);
@@ -289,9 +419,13 @@ void cheetah_gated_deltanet_step(float *state, const float *q, const float *k, c
 void cheetah_qwen_reset_state(cheetah_qwen_model_t *m);
 int cheetah_qwen_open(cheetah_qwen_model_t *m, const char *kora4_path, size_t ring_slot_bytes, bool direct_io);
 void cheetah_qwen_close(cheetah_qwen_model_t *m);
+void cheetah_qwen_build_vocab_mask(cheetah_qwen_model_t *m, const cheetah_bpe_t *bpe);
 int cheetah_qwen_forward_token(cheetah_qwen_model_t *m, uint32_t token_id, int pos,
                                const uint32_t *allowed_tokens, size_t n_allowed,
                                float *out_logits, uint32_t *out_mtp_draft, cheetah_pager_stats_t *st);
+int cheetah_qwen_prefill_batch(cheetah_qwen_model_t *m, const uint32_t *token_ids, size_t n_tokens,
+                               int start_pos, float *out_last_logits, uint32_t *out_mtp_draft,
+                               cheetah_pager_stats_t *st);
 uint32_t cheetah_sample_top_p(const float *logits, size_t vocab_size, float temperature, float top_p, uint64_t *rng);
 int cheetah_build_synthetic_qwen_moe_kora4(const char *path);
 int cheetah_build_synthetic_qwen38_hybrid_kora4(const char *path);
@@ -309,6 +443,7 @@ int cheetah_engine_init(cheetah_engine_t *eng, const char *model_path,
 void cheetah_engine_configure_isolation(cheetah_engine_t *eng, bool direct_io,
                                         bool sched_idle, bool ioprio_idle, int thermal_limit_c);
 void cheetah_engine_free(cheetah_engine_t *eng);
+int cheetah_autoload_tokenizer(cheetah_engine_t *eng, const char *model_path);
 void cheetah_moe_select_topk(const float *router_logits, int num_experts, int k, int *out_indices);
 size_t cheetah_sparse_ffn_forward(const float *w_rows, const bool *hot_mask,
                                   const float *predictor_scores, float threshold,

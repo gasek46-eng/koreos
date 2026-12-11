@@ -18,7 +18,7 @@ echo $n > $K/theme
 W=$(cat $K/custom-wallpaper 2>/dev/null); [ -f "$W" ] || W=/usr/share/kora/wallpapers/$n.jpg
 ln -sf "$W" $K/wallpaper
 BTN=$(cat $K/buttons 2>/dev/null || echo mac)
-if [ "$BTN" = mac ]; then LAYOUT="close,maximize:"; else LAYOUT=":maximize,close"; fi
+if [ "$BTN" = mac ]; then LAYOUT="close,minimize,maximize:"; else LAYOUT=":minimize,maximize,close"; fi
 G=adw-gtk3; [ -d /usr/share/themes/adw-gtk3 ] || G=Adwaita; [ $D = 1 ] && G=$G-dark
 I=Papirus; [ $D = 1 ] && I=Papirus-Dark
 SCH=default; [ $D = 1 ] && SCH=prefer-dark
@@ -104,7 +104,8 @@ printf "general {\n  col.active_border = rgba(${HL}aa)\n  col.inactive_border = 
 printf "background {\n  path = $W\n  blur_passes = 3\n}\ninput-field {\n  size = 280, 48\n  rounding = 14\n  outer_color = rgba(${HL}ff)\n  inner_color = rgba(${TB}ee)\n  font_color = rgb($FG)\n  placeholder_text = Пароль\n  position = 0, -80\n}\nlabel {\n  text = \$TIME\n  font_size = 72\n  font_family = Inter\n  color = rgb($FG)\n  position = 0, 120\n  halign = center\n  valign = center\n}\n" > $C/hypr/hyprlock.conf
 cat > ~/.local/share/themes/Kora/openbox-3/themerc <<TH
 border.width: 1
-padding.height: 7
+padding.height: 9
+padding.width: 10
 window.label.text.justify: center
 window.active.border.color: #$TB
 window.inactive.border.color: #$TB
@@ -114,6 +115,13 @@ window.active.label.text.color: #$FG
 window.inactive.label.text.color: #${FG}99
 window.active.button.unpressed.image.color: #$FG
 window.inactive.button.unpressed.image.color: #${FG}99
+window.active.button.close.unpressed.image.color: #ff5f57
+window.active.button.iconify.unpressed.image.color: #febc2e
+window.active.button.max.unpressed.image.color: #28c840
+window.active.shadow.size: 28
+window.active.shadow.color: #00000066
+window.inactive.shadow.size: 16
+window.inactive.shadow.color: #00000038
 menu.items.bg.color: #$TB
 menu.items.text.color: #$FG
 menu.items.active.bg.color: #$HL
