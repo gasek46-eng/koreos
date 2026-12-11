@@ -1,0 +1,8 @@
+#!/bin/sh
+# kora-clipboard — история буфера обмена через cliphist + wofi
+if ! command -v cliphist >/dev/null 2>&1; then
+    command -v notify-send >/dev/null 2>&1 && notify-send -a "Kora" "Буфер обмена" "Установите cliphist для истории буфера"
+    exit 0
+fi
+SEL=$(cliphist list | wofi --dmenu -i -p "📋 История буфера")
+[ -n "$SEL" ] && printf '%s\n' "$SEL" | cliphist decode | wl-copy

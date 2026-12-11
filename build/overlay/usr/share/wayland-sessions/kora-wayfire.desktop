@@ -1,0 +1,5 @@
+[Desktop Entry]
+Name=Kora (macOS Animations · Wayfire)
+Comment=Kora OS with macOS zoom/blur animations
+Exec=wayfire
+Type=Application

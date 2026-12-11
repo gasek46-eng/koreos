@@ -496,6 +496,18 @@ class Settings(Adw.Application):
         for r in self.ai_model_rows:
             self.ai_models_group.remove(r)
         self.ai_model_rows = []
+        hw_p = os.path.expanduser('~/.config/kora/hw_profile.json')
+        if os.path.isfile(hw_p):
+            try:
+                hw = json.load(open(hw_p, encoding='utf-8'))
+                toks = hw.get('decode_tok_s', '?')
+                bud = hw.get('auto_mem_budget_mb', '?')
+                rq = hw.get('recommended_quant', 'Q4_0_F16')
+                r_hw = Adw.ActionRow(title='Авто-профиль железа (kora-cheetah)',
+                                     subtitle=f"{hw.get('os_name','Linux')} {hw.get('arch_name','')} · {toks} tok/s · бюджет {bud} МБ · {rq}")
+                self.ai_models_group.add(r_hw); self.ai_model_rows.append(r_hw)
+            except Exception:
+                pass
         if not isinstance(models, list) or not models:
             r = Adw.ActionRow(title='Каталог моделей недоступен', subtitle='Проверьте установку kora-models и /usr/share/kora/models/catalog.json')
             self.ai_models_group.add(r); self.ai_model_rows.append(r)

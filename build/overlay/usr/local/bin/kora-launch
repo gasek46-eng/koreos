@@ -1,0 +1,8 @@
+#!/bin/sh
+# kora-launch <app_id> <cmd...> — фокусирует уже открытое окно или запускает приложение
+APP_ID="$1"
+shift
+if command -v wlrctl >/dev/null 2>&1 && [ -n "$APP_ID" ]; then
+    wlrctl window focus "app_id:$APP_ID" >/dev/null 2>&1 && exit 0
+fi
+exec "$@"

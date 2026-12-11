@@ -17,43 +17,43 @@
  "image#files": {
   "path": "/usr/share/kora/icons/files.png",
   "size": 44,
-  "on-click": "nautilus",
+  "on-click": "kora-launch org.gnome.Nautilus nautilus",
   "tooltip": false
  },
  "image#web": {
   "path": "/usr/share/kora/icons/web.png",
   "size": 44,
-  "on-click": "kora-browser",
+  "on-click": "kora-launch epiphany kora-browser",
   "tooltip": false
  },
  "image#tor": {
   "path": "/usr/share/kora/icons/tor.png",
   "size": 44,
-  "on-click": "torbrowser-launcher",
+  "on-click": "kora-launch Tor\\ Browser torbrowser-launcher",
   "tooltip": false
  },
  "image#tg": {
   "path": "/usr/share/kora/icons/tg.png",
   "size": 44,
-  "on-click": "kora-telegram",
+  "on-click": "kora-launch org.telegram.desktop kora-telegram",
   "tooltip": false
  },
  "image#zoom": {
   "path": "/usr/share/kora/icons/zoom.png",
   "size": 44,
-  "on-click": "kora-zoom",
+  "on-click": "kora-launch zoom kora-zoom",
   "tooltip": false
  },
  "image#term": {
   "path": "/usr/share/kora/icons/term.png",
   "size": 44,
-  "on-click": "foot",
+  "on-click": "kora-launch foot foot",
   "tooltip": false
  },
  "image#settings": {
   "path": "/usr/share/kora/icons/settings.png",
   "size": 44,
-  "on-click": "kora-settings",
+  "on-click": "kora-launch kora-settings kora-settings",
   "tooltip": false
  },
  "image#install": {

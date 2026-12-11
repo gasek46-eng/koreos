@@ -4,6 +4,8 @@
 <keyboard>
  <keybind key="W-space"><action name="Execute" command="kora-intent-bar"/></keybind>
  <keybind key="W-v"><action name="Execute" command="kora-voice --toggle"/></keybind>
+ <keybind key="W-A-v"><action name="Execute" command="kora-voice --toggle --agent"/></keybind>
+ <keybind key="W-S-v"><action name="Execute" command="kora-clipboard"/></keybind>
  <keybind key="W-Return"><action name="Execute" command="foot"/></keybind>
  <keybind key="W-i"><action name="Execute" command="kora-settings"/></keybind>
  <keybind key="W-q"><action name="Close"/></keybind>

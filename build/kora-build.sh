@@ -56,7 +56,7 @@ PKGS=(
   # language
   language-pack-ru language-pack-gnome-ru locales
 )
-OPTIONAL=(grub-btrfs adw-gtk3 papers loupe evince eog)   # installed when available in the archive
+OPTIONAL=(grub-btrfs adw-gtk3 papers loupe evince eog wlrctl cliphist wayfire)   # installed when available in the archive
 if [ "$ARCH" = "amd64" ]; then
   PKGS+=(grub-pc-bin grub-efi-amd64-bin intel-media-va-driver i965-va-driver torbrowser-launcher)
 else

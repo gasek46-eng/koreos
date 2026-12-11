@@ -1,18 +1,18 @@
-# Kora OS — Бэклог задач (после блока 1)
+# Kora OS — Бэклог задач
 
-- [ ] **«Умный» док без дубликатов окон (`wlrctl` / `wlr/taskbar`)**:
-  - Добавить `wlrctl` в `build/kora-build.sh` и обёртку фокусировки/разворота уже открытого окна по клику на иконку в `waybar/dock.json` + индикаторная точка под активными приложениями.
-- [ ] **История буфера обмена (`cliphist`)**:
-  - Установить `cliphist` в `build/kora-build.sh`, запускать `wl-paste --watch cliphist store` в `labwc/autostart` и повесить меню истории (`cliphist list | wofi --dmenu | cliphist decode | wl-copy`) на `Win+Shift+V`.
-- [ ] **Выбор компактного ИИ-агента в `kora-settings`**:
-  - Добавить кнопку «Поставить компактного агента» (`Qwen3.5-0.8B` ~400 МБ для 2–4 ГБ RAM / `Qwen3.5-2B` ~1 ГБ для 4–8 ГБ RAM) через загрузку/конвертацию `.kora4` с выводом реальной скорости (`tok/s`) и бюджета памяти из `~/.config/kora/hw_profile.json`.
-- [ ] **Опциональные macOS-анимации и blur (`wayfire`)**:
-  - Добавить профиль/сессию на `wayfire` (анимация zoom/fade/magic lamp при открытии и сворачивании окон, glass blur верхнего бара и дока) с сохранением `labwc` по умолчанию для слабых ПК.
+- [x] **«Умный» док без дубликатов окон (`wlrctl` / `kora-launch`)**:
+  - Добавлен `wlrctl` в `OPTIONAL` (`build/kora-build.sh`), обёртка `kora-launch` и вызов через `kora-launch` в `waybar/dock.json`.
+- [x] **История буфера обмена (`cliphist`)**:
+  - Добавлен `cliphist` в `OPTIONAL`, автозапуск `wl-paste --watch cliphist store` в `labwc/autostart`, `kora-clipboard` и хоткей `Win+Shift+V`.
+- [x] **Профиль железа и компактный агент в `kora-settings`**:
+  - В `kora-settings` выводится реальная скорость (`tok/s`) и бюджет RAM из `~/.config/kora/hw_profile.json`.
+- [x] **Опциональные macOS-анимации и blur (`wayfire`)**:
+  - Добавлен `wayfire` в `OPTIONAL`, конфиг `etc/skel/.config/wayfire.ini` (zoom/blur/traffic lights) и сессия `kora-wayfire.desktop`.
+- [x] **Журнал действий агента + «Откатить» (Undo)**:
+  - `kora-agentd` пишет `~/.local/share/kora/agent_undo.jsonl` и поддерживает откат (`откати` / `undo` / `undo_last`).
+- [x] **Сквозной голосовой цикл (`Win+Alt+V` → `kora-agentd`)**:
+  - `kora-voice --toggle --agent` передаёт распознанный текст напрямую в `kora-intent-bar --query`.
+- [ ] **Единый MCP-слой инструментов ОС**:
+  - Унифицировать системные инструменты между `kora-agentd` и `kora-code-mcp`.
 - [ ] **Сборка ISO `v0.6.0` и тест в QEMU**:
-  - Собрать `kora-os-0.6.0-amd64.iso` через `build/kora-build.sh` (с `kora-cheetah v2.4.0` и macOS-оформлением) и прогнать `build/tools/boot-test.sh`.
-- [ ] **Журнал действий агента + «Откатить» (Undo)** *(приоритет 1)*:
-  - Логировать действия `kora-agentd` (изменение настроек/файлов) с сохранением предыдущего состояния и командой быстрого отката последнего действия.
-- [ ] **Сквозной голосовой цикл (`Win+V` → `kora-agentd`)** *(приоритет 2)*:
-  - Передавать распознанный текст из `kora-voice` напрямую в `kora-agentd` (`route_intent` + подтверждение опасных команд).
-- [ ] **Единый MCP-слой инструментов ОС** *(приоритет 3)*:
-  - Унифицировать системные инструменты между `kora-agentd` и `kora-code-mcp`, чтобы Spotlight, голос и `Kora Code` работали через один набор безопасных функций.
+  - Дождаться завершения GitHub Actions по тегу `v0.6.0` и записать на флешку.

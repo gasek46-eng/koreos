@@ -335,6 +335,46 @@ def _handle_privacy(q: str, dry_run: bool) -> dict[str, Any]:
     return _exec_result_response("privacy_status", msg, info, extra)
 
 
+def _undo_log_path() -> str:
+    d = os.path.join(os.path.expanduser("~/.local/share"), "kora")
+    os.makedirs(d, exist_ok=True)
+    return os.path.join(d, "agent_undo.jsonl")
+
+
+def _record_undo(kind: str, undo_cmd: list[str] | None, desc: str) -> None:
+    try:
+        rec = {"ts": int(time.time()), "kind": kind, "undo_cmd": undo_cmd, "desc": desc}
+        with open(_undo_log_path(), "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    except OSError:
+        pass
+
+
+def _handle_undo(*, dry_run: bool = False) -> dict[str, Any]:
+    p = _undo_log_path()
+    if not os.path.isfile(p):
+        return make_resp(False, "undo", "История действий агента пуста")
+    try:
+        lines = [ln for ln in open(p, "r", encoding="utf-8").read().splitlines() if ln.strip()]
+    except OSError:
+        return make_resp(False, "undo", "Не удалось прочитать журнал")
+    if not lines:
+        return make_resp(False, "undo", "Нет действий для отката")
+    last = json.loads(lines[-1])
+    ucmd = last.get("undo_cmd")
+    desc = str(last.get("desc") or "последнее действие")
+    if not dry_run:
+        try:
+            with open(p, "w", encoding="utf-8") as fh:
+                fh.write("\n".join(lines[:-1]) + ("\n" if len(lines) > 1 else ""))
+        except OSError:
+            pass
+    if isinstance(ucmd, list) and ucmd:
+        info = run_cmd([str(x) for x in ucmd], timeout=10.0, dry_run=dry_run)
+        return _exec_result_response("undo", f"Откат: {desc}", info)
+    return make_resp(True, "undo", f"Запись удалена из журнала (ручной откат: {desc})")
+
+
 def _slm_tool_route(query: str, raw_reply: str, *, dry_run: bool = False) -> dict[str, Any] | None:
     """Parse structured JSON tool call from local SLM and dispatch safely."""
     s = raw_reply.strip()
@@ -355,7 +395,11 @@ def _slm_tool_route(query: str, raw_reply: str, *, dry_run: bool = False) -> dic
     if tool == "set_theme":
         theme = _match_theme(str(args.get("theme") or "").lower())
         if theme:
+            prev_p = os.path.join(kora_config_dir(), "theme")
+            prev = open(prev_p, "r", encoding="utf-8").read().strip() if os.path.isfile(prev_p) else "night"
             info = run_cmd(["kora-theme", theme], timeout=6.0, dry_run=dry_run)
+            if not dry_run:
+                _record_undo("theme", ["kora-theme", prev], f"тема {theme} -> {prev}")
             return _exec_result_response(f"theme:{theme}", f"Тема переключена: {theme}", info, {"theme": theme})
     if tool == "sys_status":
         return _handle_doctor(dry_run)
@@ -400,6 +444,9 @@ def route_intent(query: str, *, dry_run: bool = False) -> dict[str, Any]:
             if theme:
                 info = run_cmd(["kora-theme", theme], timeout=6.0, dry_run=dry_run)
                 return _exec_result_response(f"theme:{theme}", f"Тема переключена: {theme}", info, {"theme": theme})
+
+    if q in ("откат", "откати", "отмени", "undo"):
+        return _handle_undo(dry_run=dry_run)
 
     if q in ("найди", "найти", "поиск", "поиск по смыслу", "🔍 поиск по смыслу", "search", "find"):
         return _handle_search("", dry_run)
@@ -645,9 +692,14 @@ class AgentBusServer:
             sh_cmd = str(req.get("shell_cmd") or "").strip()
             if not sh_cmd:
                 return make_resp(False, "error", "Пустая команда")
+            if not self.dry_run:
+                _record_undo("exec", None, sh_cmd)
             info = run_cmd(["/bin/sh", "-c", sh_cmd], timeout=20.0, dry_run=self.dry_run)
             out_txt = (info.get("stdout") or info.get("stderr") or "Команда выполнена").strip()
             return _exec_result_response("exec_confirmed", out_txt[:400], info)
+
+        if cmd == "undo_last":
+            return _handle_undo(dry_run=self.dry_run)
 
         return make_resp(False, "error", f"Неизвестная команда cmd: {cmd}")
 
