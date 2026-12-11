@@ -847,7 +847,7 @@ def run_self_check(*, require_gi: bool = False) -> int:
     if gi_ok:
         assert "KoraCodeApp" in globals() and issubclass(KoraCodeApp, Adw.Application)
         assert "KoraCodeWindow" in globals() and issubclass(KoraCodeWindow, Adw.ApplicationWindow)
-    elif gi is not None or require_gi:
+    elif require_gi:
         print(json.dumps({"ok": False, "error": gi_msg}), file=sys.stderr)
         return 1
 

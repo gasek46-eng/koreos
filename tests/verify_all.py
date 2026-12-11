@@ -625,8 +625,10 @@ def smoke_test_kora_cheetah():
                 "main.c",
             )
         ]
+        extra_srcs = [str(cheetah_src / "src" / "metal_backend.m")] if sys.platform == "darwin" else []
+        extra_ldflags = ["-framework", "Metal", "-framework", "Foundation"] if sys.platform == "darwin" else []
         comp = subprocess.run(
-            ["cc", "-O2", "-std=c11", f"-I{cheetah_src / 'include'}", "-pthread", *src_files, "-o", str(bin_out), "-lm"],
+            ["cc", "-O2", "-std=c11", f"-I{cheetah_src / 'include'}", "-pthread", *src_files, *extra_srcs, "-o", str(bin_out), "-lm", *extra_ldflags],
             capture_output=True, text=True, timeout=20,
         )
         if comp.returncode != 0:
@@ -642,10 +644,19 @@ def smoke_test_kora_cheetah():
         if st_json.get("moe_topk") != [19, 47]:
             raise CheckFailure(f"Unexpected kora-cheetah moe_topk: {st_json}")
 
-        # Build minimal safetensors shard, convert to 4KB-aligned .kora4, and run E2E Tier 1 query via kora-slm-ctl
+        # Build minimal safetensors shard + config.json, convert to 4KB-aligned .kora4, and run E2E Tier 1 query via kora-slm-ctl
         hdr = b'{"embed.weight":{"dtype":"F32","shape":[1,32],"data_offsets":[0,128]}}'
         shard_path = tmp / "shard1.safetensors"
         shard_path.write_bytes(len(hdr).to_bytes(8, "little") + hdr + (b"\x00" * 128))
+        (tmp / "config.json").write_text(
+            '{"hidden_size":32,"intermediate_size":64,"num_hidden_layers":1,"num_attention_heads":2,"num_key_value_heads":2,"vocab_size":1}',
+            encoding="utf-8",
+        )
+        tok_vocab = {f"t{i}": i for i in range(1100)}
+        (tmp / "tokenizer.json").write_text(
+            json.dumps({"model": {"vocab": tok_vocab, "merges": ["t0 t1"]}}),
+            encoding="utf-8",
+        )
         kora4_out = tmp / "converted.kora4"
         conv = subprocess.run(
             [str(bin_out), "convert", str(shard_path), "-o", str(kora4_out)],

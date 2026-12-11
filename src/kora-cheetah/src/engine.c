@@ -266,6 +266,7 @@ int cheetah_engine_init(cheetah_engine_t *eng, const char *model_path,
             if (cheetah_safetensors_open(model_path, &eng->st) == 0) {
                 eng->model_loaded = true;
             }
+            (void)cheetah_autoload_tokenizer(eng, model_path);
         } else {
             struct stat sb;
             if (stat(model_path, &sb) == 0 && sb.st_size > 0) {
