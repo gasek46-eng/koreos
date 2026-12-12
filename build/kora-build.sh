@@ -37,7 +37,7 @@ fi
 PKGS=(
   # base, live, installer
   "${KERNEL_PKGS[@]}" casper systemd-sysv sudo dbus-user-session polkitd network-manager wpasupplicant network-manager-gnome gcc libc6-dev make ca-certificates curl wget rfkill iw pciutils usbutils
-  calamares rsync gdisk parted btrfs-progs timeshift inotify-tools dosfstools grub2-common efibootmgr zram-tools
+  calamares squashfs-tools rsync gdisk parted btrfs-progs timeshift inotify-tools dosfstools grub2-common efibootmgr zram-tools
   plymouth plymouth-theme-spinner lightdm lightdm-gtk-greeter xserver-xorg-core xserver-xorg-input-libinput
   # ru-module open base (pcscd stays disabled/masked by default: 0 MB RAM until enabled)
   pcscd libccid libpcsclite1 libnss3-tools
