@@ -1,0 +1,6 @@
+#!/bin/sh
+/usr/sbin/grub-install "$@" && exit 0
+case " $* " in
+  *"-efi"*|*"--efi-directory"*) exec /usr/sbin/grub-install "$@" --no-nvram --removable ;;
+esac
+exit 1
